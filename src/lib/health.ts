@@ -36,6 +36,7 @@ export type HealthThresholds = {
   errorRateMinRequests: number;
   /** Unauthorized sync attempts per hour above which the status degrades. */
   unauthorizedThreshold: number;
+  rejectedRateThreshold: number;
 };
 
 function envNumber(name: string, fallback: number, min: number, max: number): number {
@@ -56,6 +57,10 @@ export function getHealthThresholds(): HealthThresholds {
     errorRateThreshold: envNumber("HEALTH_ERROR_RATE_THRESHOLD", 0.2, 0, 1),
     errorRateMinRequests: Math.floor(envNumber("HEALTH_ERROR_RATE_MIN_REQUESTS", 20, 1, 1_000_000)),
     unauthorizedThreshold: Math.floor(envNumber("HEALTH_UNAUTHORIZED_THRESHOLD", 100, 0, 1_000_000)),
+    // Share of sync calls in the last hour rejected as unusable records (e.g. a renamed
+    // NetSuite field makes every record "missing UPC"). Not app errors, but a mapping
+    // break would otherwise stay invisible until the freshness limit.
+    rejectedRateThreshold: envNumber("HEALTH_REJECTED_RATE_THRESHOLD", 0.5, 0, 1),
   };
 }
 
@@ -83,6 +88,10 @@ export async function getHealthReport(now = Date.now()): Promise<HealthReport> {
        WHERE route = ? AND level = 'error' AND created_at >= ?
          AND COALESCE(outcome, '') NOT IN ('rejected', 'unauthorized') AND status <> 401`,
     );
+    const rejectedStmt = db.prepare(
+      `SELECT COUNT(*) AS n FROM api_activity
+       WHERE route = ? AND level = 'error' AND created_at >= ? AND outcome = 'rejected'`,
+    );
     const unauthorizedStmt = db.prepare(
       `SELECT COUNT(*) AS n FROM api_activity
        WHERE route = ? AND level = 'error' AND created_at >= ?
@@ -106,6 +115,7 @@ export async function getHealthReport(now = Date.now()): Promise<HealthReport> {
     const ok24h = count(successStmt, dayAgo);
     const err24h = count(errorStmt, dayAgo);
     const unauthorized1h = count(unauthorizedStmt, hourAgo);
+    const rejected1h = count(rejectedStmt, hourAgo);
     const pageCount = Number(db.pragma("page_count", { simple: true }));
     const pageSize = Number(db.pragma("page_size", { simple: true }));
 
@@ -131,6 +141,18 @@ export async function getHealthReport(now = Date.now()): Promise<HealthReport> {
         `sync error rate ${(errorRate1h * 100).toFixed(1)}% over the last hour (${err1h}/${ok1h + err1h}, limit ${(
           thresholds.errorRateThreshold * 100
         ).toFixed(0)}%)`,
+      );
+    }
+    const rejectedRate1h = rate(rejected1h, ok1h + rejected1h);
+    if (
+      rejectedRate1h != null &&
+      rejected1h >= thresholds.errorRateMinRequests &&
+      rejectedRate1h > thresholds.rejectedRateThreshold
+    ) {
+      degrade(
+        `${rejected1h} of ${ok1h + rejected1h} sync calls rejected as unusable records in the last hour (${(
+          rejectedRate1h * 100
+        ).toFixed(1)}%, limit ${(thresholds.rejectedRateThreshold * 100).toFixed(0)}%): check the Celigo/NetSuite field mapping`,
       );
     }
     if (unauthorized1h > 0) {

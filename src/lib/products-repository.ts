@@ -297,6 +297,7 @@ export function upsertProductsDetailed(
         // The incoming item's own price change, logged against its previous barcode,
         // unless it is the same old -> new transition already recorded above.
         const sameTransition =
+          existingById.barcode === existingByBarcode.barcode &&
           samePrice(existingById.price, existingByBarcode.price) &&
           samePrice(existingById.wholesale_price, existingByBarcode.wholesale_price);
         if (!sameTransition) recordPriceChange(existingById, product, existingById.barcode);

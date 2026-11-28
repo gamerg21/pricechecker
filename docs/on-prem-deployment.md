@@ -199,6 +199,7 @@ Thresholds go in `.env` (restart the app after changing them):
 | `HEALTH_ERROR_RATE_THRESHOLD` | `0.2` | Degraded when more than this share of sync calls in the last hour failed… |
 | `HEALTH_ERROR_RATE_MIN_REQUESTS` | `20` | …and at least this many sync calls arrived in that hour. Rejected source records and unauthorized (401) calls are left out of both counts. |
 | `HEALTH_UNAUTHORIZED_THRESHOLD` | `100` | Unauthorized sync attempts in the last hour are always listed in `reasons`; the status degrades only above this many. |
+| `HEALTH_REJECTED_RATE_THRESHOLD` | `0.5` | Degraded when, in the last hour, at least `HEALTH_ERROR_RATE_MIN_REQUESTS` sync calls were rejected as unusable records and they exceed this share of sync calls. Catches a broken Celigo/NetSuite field mapping without waiting for the freshness limit. |
 
 ### Alerts on status changes
 
@@ -315,11 +316,13 @@ DATA=/opt/pricechecker/data
 If step 3 printed ABORT, some live files moved and at least one did not. The files still in `$DATA` are part of the live database (a `-wal` there can hold committed data). **Do not delete anything.** Move back only what moved, without overwriting:
 
 ```bash
-ls -la "$ROLLBACK" "$DATA"
-for f in "$ROLLBACK"/price-checker.db*; do
+DATA=/opt/pricechecker/data
+ROLLBACK=/opt/pricechecker/data/pre-restore-...   # the directory step 3 created
+ls -la "${ROLLBACK:?}" "${DATA:?}"
+for f in "${ROLLBACK:?}"/price-checker.db*; do
   [ -e "$f" ] || continue
-  [ -e "$DATA/$(basename "$f")" ] && { echo "STOP: $(basename "$f") exists in both places; resolve by hand"; continue; }
-  mv -n -- "$f" "$DATA/"
+  [ -e "${DATA:?}/$(basename "$f")" ] && { echo "STOP: $(basename "$f") exists in both places; resolve by hand"; continue; }
+  mv -n -- "$f" "${DATA:?}/"
 done
 ls -la "$DATA"                             # all original price-checker.db* back in place
 systemctl start price-checker
@@ -330,13 +333,15 @@ systemctl start price-checker
 Use this only after step 4 installed the restored file, to return to the database as it was before the restore. Check that `$ROLLBACK` holds the old `price-checker.db` (plus any `-wal`/`-shm`) before deleting anything. In a new shell, find it with `ls -d /opt/pricechecker/data/pre-restore-*`.
 
 ```bash
+DATA=/opt/pricechecker/data                        # set both explicitly: a new shell has neither
+ROLLBACK=/opt/pricechecker/data/pre-restore-...   # from: ls -d /opt/pricechecker/data/pre-restore-*
 systemctl stop price-checker
-ls -la "$ROLLBACK"                         # the pre-restore price-checker.db (+ -wal/-shm)
-test -e "$ROLLBACK/price-checker.db" || { echo "STOP: no pre-restore database in $ROLLBACK"; exit 1; }
+ls -la "${ROLLBACK:?}"                     # the pre-restore price-checker.db (+ -wal/-shm)
+test -e "${ROLLBACK:?}/price-checker.db" || { echo "STOP: no pre-restore database in $ROLLBACK"; exit 1; }
 # Only the restored file and its own -wal/-shm are in $DATA now; set them aside rather than delete.
-mkdir -p "$ROLLBACK/restored" && mv -- "$DATA"/price-checker.db* "$ROLLBACK/restored/"
-mv -- "$ROLLBACK"/price-checker.db* "$DATA/"
-chown pricechecker:pricechecker "$DATA"/price-checker.db*
+mkdir -p "${ROLLBACK:?}/restored" && mv -- "${DATA:?}"/price-checker.db* "${ROLLBACK:?}/restored/"
+mv -- "${ROLLBACK:?}"/price-checker.db* "${DATA:?}/"
+chown pricechecker:pricechecker "${DATA:?}"/price-checker.db*
 systemctl start price-checker
 curl -s http://127.0.0.1:3100/api/health
 ```
