@@ -297,9 +297,9 @@ DATA=/opt/pricechecker/data
 4. Copy the restored file in, give it to the service user, and start the app:
 
    ```bash
-   { for n in price-checker.db price-checker.db-wal price-checker.db-shm; do
-       [ -e "$DATA/$n" ] && { echo "STOP: $DATA/$n is still there; finish step 3 first"; exit 1; }
-     done; true; } &&
+   ( for n in price-checker.db price-checker.db-wal price-checker.db-shm; do   # subshell: STOP must not close your root shell
+       if [ -e "$DATA/$n" ]; then echo "STOP: $DATA/$n is still there; finish step 3 first"; exit 1; fi
+     done ) &&
    cp -- "$WORK/restore.db" "$DATA/price-checker.db" &&
    chown pricechecker:pricechecker "$DATA/price-checker.db" &&
    chmod 600 "$DATA/price-checker.db" &&
