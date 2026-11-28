@@ -1,7 +1,11 @@
 import { NextResponse } from "next/server";
 import { appendApiActivity } from "@/lib/api-activity-repository";
 import { ProductRecord } from "@/lib/mock-products";
-import { celigoRecordToProduct, parseCeligoPayload } from "@/lib/celigo-mapper";
+import {
+  celigoRecordToProduct,
+  describeCeligoRecordProblem,
+  parseCeligoPayload,
+} from "@/lib/celigo-mapper";
 import { normalizeImportBatch } from "@/lib/product-import-normalizer";
 import { getProductCount, upsertProducts } from "@/lib/products-repository";
 
@@ -85,6 +89,30 @@ export async function POST(request: Request) {
 
   const products = normalizePayload(body);
   if (products.length === 0) {
+    // A single bare NetSuite record that couldn't be mapped: say which fields are missing.
+    const isBareRecord =
+      body != null &&
+      typeof body === "object" &&
+      !Array.isArray(body) &&
+      body.page_of_records == null &&
+      !Array.isArray(body.products) &&
+      Object.keys(body).length > 0;
+    if (isBareRecord) {
+      const problem = describeCeligoRecordProblem(body as Record<string, unknown>);
+      logSync(
+        400,
+        "error",
+        `Sync rejected: record missing required field(s): ${problem.missingFields.join(", ")}`,
+        problem,
+      );
+      return NextResponse.json(
+        {
+          error: `Record missing required field(s): ${problem.missingFields.join(", ")}`,
+          ...problem,
+        },
+        { status: 400 },
+      );
+    }
     logSync(
       400,
       "error",

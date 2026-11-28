@@ -35,6 +35,20 @@ function plainTextFromRichText(raw: string): string {
   return raw.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
 }
 
+/** Explain why celigoRecordToProduct would reject a record (for logging). */
+export function describeCeligoRecordProblem(record: CeligoRecord): {
+  missingFields: string[];
+  receivedKeys: string[];
+} {
+  const missingFields: string[] = [];
+  if (!getString(record, "internalId", "internalid", "internal_id", "id")) missingFields.push("id");
+  if (!getString(record, "UPC Code (Variant)", "upcCode", "barcode", "UPC", "upc")) missingFields.push("barcode (UPC)");
+  if (
+    !getString(record, "Display Name", "displayName", "name", "Item Name (Variant)", "Item Name", "itemName", "itemid", "sku")
+  ) missingFields.push("name");
+  return { missingFields, receivedKeys: Object.keys(record).slice(0, 50) };
+}
+
 /**
  * Map a single Celigo/NetSuite export record to our ProductRecord.
  * Supports field names from "Price Checker Item Export" Saved Search.
@@ -56,7 +70,11 @@ export function celigoRecordToProduct(record: CeligoRecord): ProductRecord | nul
     "Display Name",
     "displayName",
     "name",
-    "Item Name (Variant)"
+    "Item Name (Variant)",
+    "Item Name",
+    "itemName",
+    "itemid",
+    "sku"
   );
   const sku = getString(
     record,
