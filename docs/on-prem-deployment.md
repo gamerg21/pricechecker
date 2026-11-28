@@ -202,7 +202,9 @@ Thresholds go in `.env` (restart the app after changing them):
 
 ### Alerts on status changes
 
-`scripts/health-alert.sh` curls the health endpoint and POSTs a short message when the status **changes** (ok → degraded, → down, and back to ok). It does not repeat while the status stays the same. The last status is kept in `/var/lib/price-checker-health/health-status`.
+`scripts/health-alert.sh` curls the health endpoint and POSTs a short message when the status **changes** (ok → degraded, → down, and back to ok). It does not repeat while the status stays the same. A change to `degraded` or `down` is announced only after `ALERT_CONFIRM_RUNS` consecutive non-ok checks (default 2, so about 10 minutes with the 5-minute timer); a single bad check is not alerted. Recovery to `ok` is announced at once. The last status is kept in `/var/lib/price-checker-health/health-status`, and the count of unconfirmed non-ok checks in `health-status.pending` next to it.
+
+The probe retries up to 3 times, 5 seconds apart, on timeouts, connection refused (the app restarting) and 5xx answers. The body's status is trusted only on HTTP 200, or on 503 when the body says `down` (the app's own "database unreadable" answer). Any other answer, for example a 502 from a proxy or a 5xx with an `ok` body, counts as `down`, and so does no answer at all.
 
 ```bash
 sudo cp deploy/price-checker-health-alert.service.example /etc/systemd/system/price-checker-health-alert.service
@@ -220,11 +222,14 @@ Configure in `/opt/pricechecker/.env`:
 | `ALERT_WEBHOOK_FORMAT` | `json` (default) sends `{"text":"…"}`, which works with Slack-compatible webhooks: Slack, Mattermost, Rocket.Chat, Discord (append `/slack` to the Discord webhook URL), and Microsoft Teams incoming webhooks. `text` sends the message as a plain-text body, which is what ntfy-style endpoints expect (`ALERT_WEBHOOK_URL=https://ntfy.example/price-checker`). |
 | `ALERT_AUTH_TOKEN` | Optional. Sent as `Authorization: Bearer <token>`, e.g. an ntfy access token (`tk_…`) for a topic that requires login. With `text` format, ntfy alerts also get a title, priority (urgent when down) and tags. |
 | `ALERT_NAME` | Label at the start of each message (default `price-checker@<hostname>`). |
+| `ALERT_CONFIRM_RUNS` | Consecutive non-ok checks before a degraded/down alert (default `2`; `1` alerts on the first bad check). |
 | `HEALTH_URL` | Defaults to `http://127.0.0.1:3100/api/health`. |
+
+The webhook URL and the token are handed to curl as a config on stdin, so neither shows up in the process list (`ps`). Backslashes and double quotes in them are escaped. A value containing a newline or carriage return is refused: the script logs an error and exits 1 without sending.
 
 If the webhook POST fails, the script exits 1 (the unit shows failed) and keeps the old status, so the alert is retried 5 minutes later. If the app doesn't answer at all, that counts as `down`.
 
-Test it once: `sudo systemctl start price-checker-health-alert && journalctl -u price-checker-health-alert -n 5`. To force a test message, write a different status into the state file first (`echo degraded | sudo tee /var/lib/price-checker-health/health-status`).
+Test it once: `sudo systemctl start price-checker-health-alert && journalctl -u price-checker-health-alert -n 5`. To force a test message, write a different status into the state file first (`echo degraded | sudo tee /var/lib/price-checker-health/health-status`); the recovery message is sent on the next run.
 
 ### Nightly backups
 

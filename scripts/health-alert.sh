@@ -15,11 +15,22 @@
 #                         ntfy access token for a protected topic). Never logged.
 #   ALERT_NAME            label in the message (default: price-checker@<hostname>)
 #   ALERT_STATE_FILE      last known status (default: $STATE_DIRECTORY/health-status,
-#                         else /tmp/price-checker-health-status)
+#                         else /tmp/price-checker-health-status). The count of
+#                         consecutive unconfirmed non-ok checks is kept next to it
+#                         in <state file>.pending.
+#   ALERT_CONFIRM_RUNS    consecutive non-ok checks needed before alerting a change
+#                         to degraded/down (default 2). Recovery alerts at once.
+#
+# The probe retries (3 times, 5 s apart, also on connection refused). Only an
+# HTTP 200, or a 503 whose body says "down", is trusted; any other answer
+# (5xx, no answer) counts as down whatever the body says.
+#
+# The webhook URL and token are passed to curl as a config on stdin, so neither
+# appears in the process list. Values containing a newline or CR are refused.
 #
 # Exit status: 0 normally (including when the app is down: that's what alerts are
-# for); 1 when the webhook POST fails. The state file is only updated after a
-# successful POST, so a failed alert is retried on the next run.
+# for); 1 when the webhook POST fails or the config is invalid. The state file is
+# only updated after a successful POST, so a failed alert is retried on the next run.
 set -euo pipefail
 
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:3100/api/health}"
@@ -27,6 +38,7 @@ ALERT_WEBHOOK_URL="${ALERT_WEBHOOK_URL:-}"
 ALERT_WEBHOOK_FORMAT="${ALERT_WEBHOOK_FORMAT:-json}"
 ALERT_AUTH_TOKEN="${ALERT_AUTH_TOKEN:-}"
 ALERT_NAME="${ALERT_NAME:-price-checker@$(hostname -s 2>/dev/null || hostname)}"
+ALERT_CONFIRM_RUNS="${ALERT_CONFIRM_RUNS:-2}"
 if [[ -n "${ALERT_STATE_FILE:-}" ]]; then
   STATE_FILE="$ALERT_STATE_FILE"
 elif [[ -n "${STATE_DIRECTORY:-}" ]]; then
@@ -36,30 +48,61 @@ else
   STATE_FILE="/tmp/price-checker-health-status"
 fi
 
+PENDING_FILE="${STATE_FILE}.pending"
+
 log() { echo "health-alert: $*"; }
+
+[[ "$ALERT_CONFIRM_RUNS" =~ ^[1-9][0-9]*$ ]] || {
+  log "ERROR: ALERT_CONFIRM_RUNS must be a positive integer (got '${ALERT_CONFIRM_RUNS}')"
+  exit 1
+}
+
+# Values go into a curl config file (on stdin), where a newline would start a new
+# option. Refuse them instead of trying to escape them. Never log the values.
+for var in ALERT_WEBHOOK_URL ALERT_AUTH_TOKEN; do
+  if [[ "${!var}" == *$'\n'* || "${!var}" == *$'\r'* ]]; then
+    log "ERROR: ${var} contains a newline or carriage return; fix it in the environment"
+    exit 1
+  fi
+done
+
+# Escape for a double-quoted curl config value: backslashes and quotes.
+# (sed rather than ${var//}, whose backslash handling differs between bash versions.)
+curl_config_quote() {
+  printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')"
+}
 
 # --- Probe ----------------------------------------------------------------------
 body=""
 http_code="000"
-if out="$(curl -sS --max-time 15 -w '\n%{http_code}' "$HEALTH_URL" 2>&1)"; then
+# --retry covers timeouts and 408/429/5xx answers; --retry-connrefused also covers
+# the app restarting. Without --fail, the last answer's body and code are kept.
+if out="$(curl -sS --max-time 15 --retry 3 --retry-connrefused --retry-delay 5 \
+  -w '\n%{http_code}' "$HEALTH_URL" 2>/dev/null)"; then
   http_code="${out##*$'\n'}"
   body="${out%$'\n'*}"
 fi
 
-status="$(printf '%s' "$body" | sed -n 's/.*"status":"\([a-z]*\)".*/\1/p' | head -n 1)"
-reasons="$(printf '%s' "$body" | sed -n 's/.*"reasons":\[\([^]]*\)\].*/\1/p' | head -n 1 | sed 's/","/; /g; s/^"//; s/"$//')"
+body_status="$(printf '%s' "$body" | sed -n 's/.*"status":"\([a-z]*\)".*/\1/p' | head -n 1)"
+body_reasons="$(printf '%s' "$body" | sed -n 's/.*"reasons":\[\([^]]*\)\].*/\1/p' | head -n 1 | sed 's/","/; /g; s/^"//; s/"$//')"
 
-case "$status" in
-  ok | degraded | down) ;;
-  *)
-    status="down"
-    if [[ "$http_code" == "000" ]]; then
-      reasons="health endpoint unreachable (${HEALTH_URL})"
-    else
-      reasons="health endpoint returned HTTP ${http_code} without a status"
-    fi
-    ;;
-esac
+# Trust the body only for a 200 (ok/degraded) or a 503 that says down (the app's
+# own "database unreadable" answer). Anything else, e.g. a proxy's 502 page or a
+# 5xx carrying a stale "ok" body, means down.
+status="down"
+reasons=""
+if [[ "$http_code" == "200" && "$body_status" =~ ^(ok|degraded|down)$ ]]; then
+  status="$body_status"
+  reasons="$body_reasons"
+elif [[ "$http_code" == "503" && "$body_status" == "down" ]]; then
+  reasons="$body_reasons"
+elif [[ "$http_code" == "000" ]]; then
+  reasons="health endpoint unreachable (${HEALTH_URL})"
+elif [[ "$http_code" == "200" ]]; then
+  reasons="health endpoint returned HTTP 200 without a status"
+else
+  reasons="health endpoint returned HTTP ${http_code}"
+fi
 
 previous="unknown"
 [[ -f "$STATE_FILE" ]] && previous="$(head -n 1 "$STATE_FILE" | tr -cd 'a-z')"
@@ -68,13 +111,29 @@ previous="unknown"
 log "status=${status} previous=${previous} http=${http_code}${reasons:+ reasons=\"${reasons}\"}"
 
 if [[ "$status" == "$previous" ]]; then
+  # Back to the confirmed status: forget any unconfirmed blip.
+  rm -f -- "$PENDING_FILE"
   exit 0
 fi
 
 # First run with a healthy app: remember it, nothing to announce.
 if [[ "$previous" == "unknown" && "$status" == "ok" ]]; then
   echo "$status" >"$STATE_FILE"
+  rm -f -- "$PENDING_FILE"
   exit 0
+fi
+
+# A change to degraded/down must be seen ALERT_CONFIRM_RUNS times in a row (any
+# mix of degraded and down) before it is announced. Recovery is announced at once.
+if [[ "$status" != "ok" ]]; then
+  pending=0
+  [[ -f "$PENDING_FILE" ]] && pending="$(head -n 1 "$PENDING_FILE" | tr -cd '0-9')"
+  pending=$(( ${pending:-0} + 1 ))
+  echo "$pending" >"$PENDING_FILE"
+  if (( pending < ALERT_CONFIRM_RUNS )); then
+    log "unconfirmed ${status} (${pending}/${ALERT_CONFIRM_RUNS}); not alerting yet"
+    exit 0
+  fi
 fi
 
 case "$status" in
@@ -86,6 +145,7 @@ esac
 if [[ -z "$ALERT_WEBHOOK_URL" ]]; then
   log "ALERT_WEBHOOK_URL not set; not sending: ${message}"
   echo "$status" >"$STATE_FILE"
+  rm -f -- "$PENDING_FILE"
   exit 0
 fi
 
@@ -106,18 +166,18 @@ else
   payload="{\"text\":\"${escaped}\"}"
 fi
 
+# URL and token go in a curl config on stdin so neither appears in the process list.
+curl_config="url = $(curl_config_quote "$ALERT_WEBHOOK_URL")"
 if [[ -n "$ALERT_AUTH_TOKEN" ]]; then
-  # Passed via a curl config on stdin so the token never appears in the process list.
-  auth_config="header = \"Authorization: Bearer ${ALERT_AUTH_TOKEN}\""
-else
-  auth_config=""
+  curl_config+=$'\n'"header = $(curl_config_quote "Authorization: Bearer ${ALERT_AUTH_TOKEN}")"
 fi
 
-if printf '%s\n' "$auth_config" | curl -sS --fail --max-time 15 -K - -X POST \
+if printf '%s\n' "$curl_config" | curl -sS --fail --max-time 15 -K - -X POST \
   -H "Content-Type: ${content_type}" ${headers[@]+"${headers[@]}"} \
-  --data-binary "$payload" "$ALERT_WEBHOOK_URL" >/dev/null; then
+  --data-binary "$payload" >/dev/null; then
   log "alert sent: ${message}"
   echo "$status" >"$STATE_FILE"
+  rm -f -- "$PENDING_FILE"
 else
   log "ERROR: webhook POST failed; will retry on the next run"
   exit 1
