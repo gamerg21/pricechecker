@@ -23,6 +23,7 @@ Security and data-integrity fixes from a multi-reviewer audit of the admin side.
 ### Notes
 - After upgrading, existing admin sessions end and admins sign in again once. Changing your own password also signs you out.
 - Celigo: an item whose price is removed in NetSuite is rejected (`missing: price`) and keeps its last synced price until fixed at the source.
+- Known limitation: when two items share a UPC and the newer one later loses that UPC upstream (cleared or inactivated), the other item is logged as `skipped_stale` on every sync and the barcode keeps the old item's data. Re-saving the remaining item in NetSuite (newer Last Modified) resolves it; v1.2's compare report and data-quality page surface these cases.
 - Previous release: `v1.1.0`
 
 ## 1.1.0 - 2026-11-28
