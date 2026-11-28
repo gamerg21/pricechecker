@@ -5,6 +5,12 @@ import { usePathname } from "next/navigation";
 import { useState } from "react";
 import { logoutAction } from "../actions";
 
+/** Customer-facing scan pages, opened in a new tab so the admin session stays put. */
+const SCAN_LINKS = [
+  { href: "/", label: "Kiosk", title: "Kiosk price checker (/)" },
+  { href: "/lookup", label: "Lookup", title: "Employee manual lookup (/lookup)" },
+];
+
 const NAV_LINKS = [
   { href: "/admin", label: "Dashboard" },
   { href: "/admin/products", label: "Products" },
@@ -64,12 +70,19 @@ export function AdminHeader() {
         </nav>
 
         <div className="ml-auto hidden items-center gap-2 md:flex">
-          <Link
-            href="/"
-            className="rounded-md px-3 py-1.5 text-sm font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
-          >
-            Open price checker ↗
-          </Link>
+          <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">Scan</span>
+          {SCAN_LINKS.map((link) => (
+            <a
+              key={link.href}
+              href={link.href}
+              target="_blank"
+              rel="noreferrer"
+              title={link.title}
+              className="rounded-md px-3 py-1.5 text-sm font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
+            >
+              {link.label} ↗
+            </a>
+          ))}
           <form action={logoutAction}>
             <button
               type="submit"
@@ -117,14 +130,18 @@ export function AdminHeader() {
                 </li>
               );
             })}
-            <li>
-              <Link
-                href="/"
-                className="block rounded-md px-3 py-2 text-sm font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
-              >
-                Open price checker ↗
-              </Link>
-            </li>
+            {SCAN_LINKS.map((link) => (
+              <li key={link.href}>
+                <a
+                  href={link.href}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block rounded-md px-3 py-2 text-sm font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
+                >
+                  {link.title} ↗
+                </a>
+              </li>
+            ))}
             <li>
               <form action={logoutAction}>
                 <button
