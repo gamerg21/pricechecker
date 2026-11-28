@@ -195,9 +195,10 @@ Thresholds go in `.env` (restart the app after changing them):
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `HEALTH_SYNC_STALE_MINUTES` | `180` | Degraded when the last successful sync is older than this. Set it above your quietest normal gap (nights, weekends) to avoid a nightly alert pair. |
+| `HEALTH_SYNC_STALE_MINUTES` | `1440` | Degraded when the last successful (HTTP 200) sync call is older than this. Any 200 counts, even one whose records were all skipped. Keep it above your quietest normal gap (nights, weekends) to avoid a nightly alert pair. |
 | `HEALTH_ERROR_RATE_THRESHOLD` | `0.2` | Degraded when more than this share of sync calls in the last hour failed… |
-| `HEALTH_ERROR_RATE_MIN_REQUESTS` | `20` | …and at least this many sync calls arrived in that hour. |
+| `HEALTH_ERROR_RATE_MIN_REQUESTS` | `20` | …and at least this many sync calls arrived in that hour. Rejected source records and unauthorized (401) calls are left out of both counts. |
+| `HEALTH_UNAUTHORIZED_THRESHOLD` | `100` | Unauthorized sync attempts in the last hour are always listed in `reasons`; the status degrades only above this many. |
 
 ### Alerts on status changes
 

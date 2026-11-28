@@ -57,16 +57,20 @@ The page shows the first 200 rows of each list; "Download CSV" has all of them. 
 `GET /api/health` needs no login and returns only aggregate numbers:
 
 ```json
-{"status":"ok","checks":{"db":"ok","lastSuccessfulSyncAgeMin":3,"errorRate1h":0,"errorRate24h":0.0042,"dbSizeBytes":551550976},"reasons":[],"checkedAt":"2026-11-28T17:00:00.000Z"}
+{"status":"ok","checks":{"db":"ok","lastSuccessfulSyncAgeMin":3,"errorRate1h":0,"errorRate24h":0.0042,"dbSizeBytes":551550976},"reasons":["2 unauthorized sync attempt(s) in the last hour"],"checkedAt":"2026-11-28T17:00:00.000Z"}
 ```
 
 | Status | When | HTTP |
 |--------|------|------|
 | `ok` | Database readable, recent successful sync, error rate normal. | 200 |
-| `degraded` | No successful sync for more than `HEALTH_SYNC_STALE_MINUTES` (default 180), or none recorded at all; or the sync error rate over the last hour is above `HEALTH_ERROR_RATE_THRESHOLD` (default 0.2) with at least `HEALTH_ERROR_RATE_MIN_REQUESTS` (default 20) calls. `reasons` says which. | 200 |
+| `degraded` | No successful sync for more than `HEALTH_SYNC_STALE_MINUTES` (default 1440, one day), or none recorded at all; or the sync error rate over the last hour is above `HEALTH_ERROR_RATE_THRESHOLD` (default 0.2) with at least `HEALTH_ERROR_RATE_MIN_REQUESTS` (default 20) calls; or more than `HEALTH_UNAUTHORIZED_THRESHOLD` (default 100) unauthorized sync attempts in the last hour. `reasons` says which. | 200 |
 | `down` | The database can't be opened or read. | 503 |
 
-Rejected calls with a bad `x-sync-key` count as errors, so a rotated key in Celigo shows up as `degraded`. Set `HEALTH_SYNC_STALE_MINUTES` longer than the quietest normal gap between syncs (overnight, weekends), or you'll get a nightly degraded/recovered pair of alerts.
+The error rate leaves out rejected source records (`outcome = rejected`, a NetSuite data problem shown on `/admin/sync-errors`) and unauthorized calls (401). Both are excluded from the error count and the total, so the rate measures the app failing to handle valid calls.
+
+Unauthorized calls are reported separately: when there were any in the last hour, `reasons` lists the count even while the status is `ok`. The status degrades only above `HEALTH_UNAUTHORIZED_THRESHOLD`.
+
+Freshness deliberately uses the last HTTP 200 sync call of any kind, even one whose records were all skipped as stale or unchanged. It proves Celigo is still calling with a valid key. A rotated key in Celigo stops all 200s, so it shows up as `degraded` once the freshness limit passes. Set `HEALTH_SYNC_STALE_MINUTES` longer than the quietest normal gap between syncs (overnight, weekends), or you'll get a nightly degraded/recovered pair of alerts.
 
 The endpoint is not behind the admin login, so **keep it off the internet**: the example nginx site only proxies `/api/sync/products`. The alert script calls it on `127.0.0.1:3100`. Alerting and backups: [on-prem-deployment.md §9](on-prem-deployment.md#9-monitoring-alerts-and-backups).
 

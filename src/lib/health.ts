@@ -13,12 +13,19 @@ export type HealthReport = {
     db: "ok" | "error";
     /** Minutes since the last successful sync; null when none is recorded. */
     lastSuccessfulSyncAgeMin: number | null;
-    /** Share of sync calls in the window that failed (0..1); null when there were none. */
+    /**
+     * Share of sync calls in the window that failed (0..1); null when there were none.
+     * Rejected source records (outcome 'rejected') and unauthorized calls (401) are
+     * left out of both counts: they are bad data or a bad key, not the app failing.
+     */
     errorRate1h: number | null;
     errorRate24h: number | null;
     dbSizeBytes: number | null;
   };
-  /** Short human-readable reasons for a non-ok status. */
+  /**
+   * Short human-readable reasons for a non-ok status. May also hold an informational
+   * entry (unauthorized attempts in the last hour) while the status is still ok.
+   */
   reasons: string[];
   checkedAt: string;
 };
@@ -27,6 +34,8 @@ export type HealthThresholds = {
   syncStaleMinutes: number;
   errorRateThreshold: number;
   errorRateMinRequests: number;
+  /** Unauthorized sync attempts per hour above which the status degrades. */
+  unauthorizedThreshold: number;
 };
 
 function envNumber(name: string, fallback: number, min: number, max: number): number {
@@ -36,12 +45,17 @@ function envNumber(name: string, fallback: number, min: number, max: number): nu
   return Number.isFinite(n) && n >= min && n <= max ? n : fallback;
 }
 
-/** Thresholds from env: HEALTH_SYNC_STALE_MINUTES, HEALTH_ERROR_RATE_THRESHOLD, HEALTH_ERROR_RATE_MIN_REQUESTS. */
+/**
+ * Thresholds from env: HEALTH_SYNC_STALE_MINUTES, HEALTH_ERROR_RATE_THRESHOLD,
+ * HEALTH_ERROR_RATE_MIN_REQUESTS, HEALTH_UNAUTHORIZED_THRESHOLD.
+ */
 export function getHealthThresholds(): HealthThresholds {
   return {
-    syncStaleMinutes: envNumber("HEALTH_SYNC_STALE_MINUTES", 180, 1, 525_600),
+    // A day: the sync is a delta, so quiet nights and weekends send nothing.
+    syncStaleMinutes: envNumber("HEALTH_SYNC_STALE_MINUTES", 1440, 1, 525_600),
     errorRateThreshold: envNumber("HEALTH_ERROR_RATE_THRESHOLD", 0.2, 0, 1),
     errorRateMinRequests: Math.floor(envNumber("HEALTH_ERROR_RATE_MIN_REQUESTS", 20, 1, 1_000_000)),
+    unauthorizedThreshold: Math.floor(envNumber("HEALTH_UNAUTHORIZED_THRESHOLD", 100, 0, 1_000_000)),
   };
 }
 
@@ -57,47 +71,80 @@ export async function getHealthReport(now = Date.now()): Promise<HealthReport> {
     const { default: db } = await import("@/lib/db");
     db.prepare("SELECT 1").get();
 
-    // All three use idx_api_activity_route_level_created.
-    const countStmt = db.prepare(
-      `SELECT COUNT(*) AS n FROM api_activity WHERE route = ? AND level = ? AND created_at >= ?`,
+    // All of these use idx_api_activity_route_level_created; the outcome/status
+    // conditions filter the (small) matching range.
+    const successStmt = db.prepare(
+      `SELECT COUNT(*) AS n FROM api_activity
+       WHERE route = ? AND level = 'success' AND created_at >= ?`,
     );
-    const count = (level: "success" | "error", sinceMs: number) =>
-      (countStmt.get(SYNC_ROUTE, level, new Date(sinceMs).toISOString()) as { n: number }).n;
+    // Rejected source records and unauthorized calls are not app failures.
+    const errorStmt = db.prepare(
+      `SELECT COUNT(*) AS n FROM api_activity
+       WHERE route = ? AND level = 'error' AND created_at >= ?
+         AND COALESCE(outcome, '') NOT IN ('rejected', 'unauthorized') AND status <> 401`,
+    );
+    const unauthorizedStmt = db.prepare(
+      `SELECT COUNT(*) AS n FROM api_activity
+       WHERE route = ? AND level = 'error' AND created_at >= ?
+         AND (outcome = 'unauthorized' OR status = 401)`,
+    );
+    const count = (stmt: typeof successStmt, sinceMs: number) =>
+      (stmt.get(SYNC_ROUTE, new Date(sinceMs).toISOString()) as { n: number }).n;
+    // Freshness is the last 200 response of any kind, even one whose records were all
+    // skipped as stale. That is deliberate: it proves Celigo is still calling with a
+    // valid key, which is what this check is for.
     const lastSuccessAt = (
       db
         .prepare(`SELECT MAX(created_at) AS at FROM api_activity WHERE route = ? AND level = 'success'`)
         .get(SYNC_ROUTE) as { at: string | null }
     ).at;
 
-    const ok1h = count("success", now - 60 * 60 * 1000);
-    const err1h = count("error", now - 60 * 60 * 1000);
-    const ok24h = count("success", now - 24 * 60 * 60 * 1000);
-    const err24h = count("error", now - 24 * 60 * 60 * 1000);
+    const hourAgo = now - 60 * 60 * 1000;
+    const dayAgo = now - 24 * 60 * 60 * 1000;
+    const ok1h = count(successStmt, hourAgo);
+    const err1h = count(errorStmt, hourAgo);
+    const ok24h = count(successStmt, dayAgo);
+    const err24h = count(errorStmt, dayAgo);
+    const unauthorized1h = count(unauthorizedStmt, hourAgo);
     const pageCount = Number(db.pragma("page_count", { simple: true }));
     const pageSize = Number(db.pragma("page_size", { simple: true }));
 
     const ageMin = lastSuccessAt ? Math.max(0, Math.floor((now - Date.parse(lastSuccessAt)) / 60_000)) : null;
     const errorRate1h = rate(err1h, ok1h + err1h);
     const reasons: string[] = [];
+    let degraded = false;
+    const degrade = (reason: string) => {
+      degraded = true;
+      reasons.push(reason);
+    };
     if (ageMin == null) {
-      reasons.push("no successful sync recorded");
+      degrade("no successful sync recorded");
     } else if (ageMin > thresholds.syncStaleMinutes) {
-      reasons.push(`last successful sync ${ageMin} min ago (limit ${thresholds.syncStaleMinutes})`);
+      degrade(`last successful sync ${ageMin} min ago (limit ${thresholds.syncStaleMinutes})`);
     }
     if (
       errorRate1h != null &&
       ok1h + err1h >= thresholds.errorRateMinRequests &&
       errorRate1h > thresholds.errorRateThreshold
     ) {
-      reasons.push(
+      degrade(
         `sync error rate ${(errorRate1h * 100).toFixed(1)}% over the last hour (${err1h}/${ok1h + err1h}, limit ${(
           thresholds.errorRateThreshold * 100
         ).toFixed(0)}%)`,
       );
     }
+    if (unauthorized1h > 0) {
+      const text = `${unauthorized1h} unauthorized sync attempt(s) in the last hour`;
+      if (unauthorized1h > thresholds.unauthorizedThreshold) {
+        degrade(`${text} (limit ${thresholds.unauthorizedThreshold})`);
+      } else {
+        // Informational only: a few bad-key calls (scanners, a key being rotated).
+        reasons.push(text);
+      }
+    }
 
     return {
-      status: reasons.length > 0 ? "degraded" : "ok",
+      status: degraded ? "degraded" : "ok",
       checks: {
         db: "ok",
         lastSuccessfulSyncAgeMin: ageMin,
