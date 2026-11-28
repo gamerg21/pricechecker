@@ -297,7 +297,9 @@ DATA=/opt/pricechecker/data
 4. Copy the restored file in, give it to the service user, and start the app:
 
    ```bash
-   ! ls "$DATA"/price-checker.db* >/dev/null 2>&1 &&   # no db, -wal or -shm may remain
+   { for n in price-checker.db price-checker.db-wal price-checker.db-shm; do
+       [ -e "$DATA/$n" ] && { echo "STOP: $DATA/$n is still there; finish step 3 first"; exit 1; }
+     done; true; } &&
    cp -- "$WORK/restore.db" "$DATA/price-checker.db" &&
    chown pricechecker:pricechecker "$DATA/price-checker.db" &&
    chmod 600 "$DATA/price-checker.db" &&
@@ -326,15 +328,18 @@ ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
   [ -d "$ROLLBACK" ] || { echo "STOP: $ROLLBACK is not a directory; set ROLLBACK first"; exit 1; }
   systemctl is-active --quiet price-checker && { echo "STOP: the app is running"; exit 1; }
   shopt -s nullglob
-  for f in "$ROLLBACK"/price-checker.db*; do
-    name="$(basename "$f")"
-    [ -e "$DATA/$name" ] && { echo "STOP: $name exists in both places; resolve by hand"; exit 1; }
+  # Only the three SQLite files; other price-checker.db.* files (old .bak copies) are left alone.
+  for name in price-checker.db price-checker.db-wal price-checker.db-shm; do
+    f="$ROLLBACK/$name"
+    [ -e "$f" ] || continue
+    if [ -e "$DATA/$name" ]; then echo "STOP: $name exists in both places; resolve by hand"; exit 1; fi
     mv -n -- "$f" "$DATA/"
     [ -e "$DATA/$name" ] && [ ! -e "$f" ] || { echo "STOP: moving $name failed"; exit 1; }
   done
   [ -e "$DATA/price-checker.db" ] || { echo "STOP: no price-checker.db in $DATA"; exit 1; }
-  left=("$ROLLBACK"/price-checker.db*)
-  [ ${#left[@]} -eq 0 ] || { echo "STOP: files still in $ROLLBACK: ${left[*]}"; exit 1; }
+  for name in price-checker.db price-checker.db-wal price-checker.db-shm; do
+    if [ -e "$ROLLBACK/$name" ]; then echo "STOP: $name still in $ROLLBACK"; exit 1; fi
+  done
   ls -la "$DATA"
   systemctl start price-checker
   echo "OK: original files back in place; app started"
@@ -358,17 +363,25 @@ ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
   [ -e "$ROLLBACK/price-checker.db" ] || { echo "STOP: no pre-restore database in $ROLLBACK"; exit 1; }
   shopt -s nullglob
   # 1. Set the restored file and its own -wal/-shm aside; $DATA must end up empty of them.
+  # Only the three SQLite files; other price-checker.db.* files (old .bak copies) are left alone.
+  files=(price-checker.db price-checker.db-wal price-checker.db-shm)
   mkdir -p "$ROLLBACK/restored"
-  for f in "$DATA"/price-checker.db*; do mv -- "$f" "$ROLLBACK/restored/"; done
-  leftover=("$DATA"/price-checker.db*)
-  [ ${#leftover[@]} -eq 0 ] || { echo "STOP: could not clear $DATA: ${leftover[*]}"; exit 1; }
+  for name in "${files[@]}"; do
+    if [ -e "$DATA/$name" ]; then mv -- "$DATA/$name" "$ROLLBACK/restored/"; fi
+  done
+  for name in "${files[@]}"; do
+    if [ -e "$DATA/$name" ]; then echo "STOP: could not clear $DATA/$name"; exit 1; fi
+  done
   # 2. Move every original back and check each one arrived.
-  for f in "$ROLLBACK"/price-checker.db*; do
-    name="$(basename "$f")"
+  for name in "${files[@]}"; do
+    f="$ROLLBACK/$name"
+    [ -e "$f" ] || continue
     mv -n -- "$f" "$DATA/"
     [ -e "$DATA/$name" ] && [ ! -e "$f" ] || { echo "STOP: moving $name back failed"; exit 1; }
   done
-  chown pricechecker:pricechecker "$DATA"/price-checker.db*
+  for name in "${files[@]}"; do
+    if [ -e "$DATA/$name" ]; then chown pricechecker:pricechecker "$DATA/$name"; fi
+  done
   ls -la "$DATA"
   systemctl start price-checker
   echo "OK: rolled back; app started"
