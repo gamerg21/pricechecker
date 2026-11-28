@@ -45,7 +45,12 @@ const updateByIdStmt = db.prepare(`
       wholesale_price = @wholesalePrice,
       currency = @currency,
       image_url = @imageUrl,
-      updated_at = @updatedAt,
+      -- An undated record keeps the stored source date (text and timestamp together),
+      -- so the admin "Updated" column displays and sorts by the same value.
+      updated_at = CASE
+        WHEN @updatedAtTs IS NULL AND updated_at_ts IS NOT NULL THEN updated_at
+        ELSE @updatedAt
+      END,
       updated_at_ts = COALESCE(@updatedAtTs, updated_at_ts)
   WHERE id = @id;
 `);
@@ -60,7 +65,12 @@ const updateByBarcodeStmt = db.prepare(`
       wholesale_price = @wholesalePrice,
       currency = @currency,
       image_url = @imageUrl,
-      updated_at = @updatedAt,
+      -- An undated record keeps the stored source date (text and timestamp together),
+      -- so the admin "Updated" column displays and sorts by the same value.
+      updated_at = CASE
+        WHEN @updatedAtTs IS NULL AND updated_at_ts IS NOT NULL THEN updated_at
+        ELSE @updatedAt
+      END,
       updated_at_ts = COALESCE(@updatedAtTs, updated_at_ts)
   WHERE barcode = @barcode;
 `);
