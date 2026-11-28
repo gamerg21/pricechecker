@@ -146,7 +146,7 @@ UFW ships on Ubuntu; on Debian install if needed: `sudo apt install ufw`.
 ### Service user, data, and backups
 
 - Run the app as a **non-root** user under **systemd** (see [deploy/price-checker.service.example](../deploy/price-checker.service.example)).
-- **Backup** the SQLite file (`data/*.db`) on a schedule.
+- **Backup** the SQLite file on a schedule: see [§9](#9-monitoring-alerts-and-backups) for the nightly backup timer and the restore procedure.
 
 ### Admin UI (`/admin`)
 
@@ -166,7 +166,7 @@ After `npm run build`, run `npm run start` (or the systemd unit) so Node listens
 3. **WAN (HTTPS):** POST to `https://<public-host>/api/sync/products` with JSON body—expect `401` when the header is missing or wrong (`503` if `SYNC_API_KEY` is not configured); with key, expect `200` and `upsertedCount`.
 4. **Celigo:** Run the flow, then open `/admin/products` or scan a barcode on `/`.
 
-## 8. Quick sync test (curl)
+## 8. Quick sync test (curl) and health check
 
 ```bash
 curl -X POST "https://<public-host>/api/sync/products" \
@@ -176,3 +176,115 @@ curl -X POST "https://<public-host>/api/sync/products" \
 ```
 
 On LAN only (no TLS): use `http://<VM-IP>:3100` instead of `https://<public-host>`.
+
+Health (on the VM itself; this endpoint is not exposed through nginx):
+
+```bash
+curl -s http://127.0.0.1:3100/api/health
+```
+
+## 9. Monitoring, alerts, and backups
+
+### Health endpoint (LAN only)
+
+`GET /api/health` returns `ok`, `degraded` (stale sync or high sync error rate) or `down` (HTTP 503, database unreadable). It needs no login but contains only aggregate numbers. Details and thresholds: [admin-observability.md](admin-observability.md#health-endpoint).
+
+nginx in the example config exposes **only** `/api/sync/products` to the internet. Keep it that way. If you enable the optional full-site `location /` block, add `location /api/health { deny all; }` to that public server block too, or restrict it to your LAN with `allow`/`deny`.
+
+Thresholds go in `.env` (restart the app after changing them):
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `HEALTH_SYNC_STALE_MINUTES` | `180` | Degraded when the last successful sync is older than this. Set it above your quietest normal gap (nights, weekends) to avoid a nightly alert pair. |
+| `HEALTH_ERROR_RATE_THRESHOLD` | `0.2` | Degraded when more than this share of sync calls in the last hour failed… |
+| `HEALTH_ERROR_RATE_MIN_REQUESTS` | `20` | …and at least this many sync calls arrived in that hour. |
+
+### Alerts on status changes
+
+`scripts/health-alert.sh` curls the health endpoint and POSTs a short message when the status **changes** (ok → degraded, → down, and back to ok). It does not repeat while the status stays the same. The last status is kept in `/var/lib/price-checker-health/health-status`.
+
+```bash
+sudo cp deploy/price-checker-health-alert.service.example /etc/systemd/system/price-checker-health-alert.service
+sudo cp deploy/price-checker-health-alert.timer.example   /etc/systemd/system/price-checker-health-alert.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now price-checker-health-alert.timer
+journalctl -u price-checker-health-alert -n 20      # one line per run
+```
+
+Configure in `/opt/pricechecker/.env`:
+
+| Variable | Meaning |
+|----------|---------|
+| `ALERT_WEBHOOK_URL` | Incoming-webhook URL. When unset, transitions are only logged to the journal. |
+| `ALERT_WEBHOOK_FORMAT` | `json` (default) sends `{"text":"…"}`, which works with Slack-compatible webhooks: Slack, Mattermost, Rocket.Chat, Discord (append `/slack` to the Discord webhook URL), and Microsoft Teams incoming webhooks. `text` sends the message as a plain-text body, which is what ntfy-style endpoints expect (`ALERT_WEBHOOK_URL=https://ntfy.example/price-checker`). |
+| `ALERT_NAME` | Label at the start of each message (default `price-checker@<hostname>`). |
+| `HEALTH_URL` | Defaults to `http://127.0.0.1:3100/api/health`. |
+
+If the webhook POST fails, the script exits 1 (the unit shows failed) and keeps the old status, so the alert is retried 5 minutes later. If the app doesn't answer at all, that counts as `down`.
+
+Test it once: `sudo systemctl start price-checker-health-alert && journalctl -u price-checker-health-alert -n 5`. To force a test message, write a different status into the state file first (`echo degraded | sudo tee /var/lib/price-checker-health/health-status`).
+
+### Nightly backups
+
+`scripts/backup-db.sh` makes an online copy with `sqlite3 <db> ".backup …"` (safe while the app is running), checks the copy with `PRAGMA quick_check`, gzips it to `price-checker-YYYYmmdd-HHMMSS.db.gz`, copies `public/kiosk-screensaver.png` next to it if present, and keeps the newest `BACKUP_KEEP` of each. With `BACKUP_REMOTE` set it also rsyncs the newest files off the VM. Any failure exits non-zero, so the timer unit shows **failed** (check with `systemctl list-timers` / `systemctl --failed`, or alert on it).
+
+```bash
+sudo apt install sqlite3 rsync
+sudo cp deploy/price-checker-backup.service.example /etc/systemd/system/price-checker-backup.service
+sudo cp deploy/price-checker-backup.timer.example   /etc/systemd/system/price-checker-backup.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now price-checker-backup.timer
+sudo systemctl start price-checker-backup            # run once now
+journalctl -u price-checker-backup -n 20
+ls -lh /var/lib/price-checker-backups/
+```
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `BACKUP_DIR` | `/var/lib/price-checker-backups` (from the unit; `<app>/backups` when run by hand) | Where backups go. |
+| `BACKUP_KEEP` | `14` | Backups to keep locally. |
+| `BACKUP_REMOTE` | unset | rsync destination such as `backup@nas:/srv/backups/price-checker`. Uses ssh in batch mode: create a key for the service user (`sudo -u pricechecker ssh-keygen -t ed25519`, file under `/opt/pricechecker/.ssh/`), authorize it on the target, and connect once by hand (`sudo -u pricechecker ssh backup@nas true`) to accept the host key. Old files on the remote are not pruned; rotate them there. |
+| `SQLITE_PATH` | `<app>/data/price-checker.db` | Same variable the app uses. |
+
+Disk: a copy needs about the size of the database (≈550 MB) of free space while it is compressed. A gzipped copy is usually much smaller, and 14 are kept. A backup of a database that size takes tens of seconds and runs at idle I/O priority.
+
+### Restore
+
+1. Pick a backup and check it first (as a user that can read the backup dir):
+
+   ```bash
+   gunzip -c /var/lib/price-checker-backups/price-checker-YYYYmmdd-HHMMSS.db.gz > /tmp/restore.db
+   sqlite3 /tmp/restore.db "PRAGMA integrity_check;"     # must print: ok
+   ```
+
+2. Stop the app so nothing writes during the swap. Celigo retries failed calls; anything synced after the backup time must be re-sent (step 6).
+
+   ```bash
+   sudo systemctl stop price-checker
+   ```
+
+3. Move the current database **and its `-wal` / `-shm` files** aside. Never leave an old `-wal` next to a restored file: SQLite would replay it into the restored database and corrupt it.
+
+   ```bash
+   cd /opt/pricechecker/data
+   sudo mkdir -p pre-restore && sudo mv price-checker.db price-checker.db-wal price-checker.db-shm pre-restore/ 2>/dev/null; ls pre-restore
+   ```
+
+4. Put the restored copy in place with the service user as owner:
+
+   ```bash
+   sudo install -o pricechecker -g pricechecker -m 600 /tmp/restore.db /opt/pricechecker/data/price-checker.db
+   # Optional: restore the kiosk logo from the same night
+   sudo install -o pricechecker -g pricechecker -m 644 /var/lib/price-checker-backups/kiosk-screensaver-YYYYmmdd-HHMMSS.png /opt/pricechecker/public/kiosk-screensaver.png
+   ```
+
+5. Start and verify:
+
+   ```bash
+   sudo systemctl start price-checker
+   curl -s http://127.0.0.1:3100/api/health
+   ```
+
+   The app switches the restored file back to WAL mode on open and runs any pending migrations.
+
+6. Catch up on changes since the backup: re-run the Celigo flow for the gap (or a full export), or import a full NetSuite CSV on `/admin/upload`. Then run the NetSuite compare on `/admin/data-quality/compare` to confirm nothing is missing. Remove `data/pre-restore/` and `/tmp/restore.db` once you're satisfied.

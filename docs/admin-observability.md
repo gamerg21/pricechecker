@@ -7,8 +7,12 @@
 | `/admin` | Sync health: 24h ok/error counts, error rate, last successful sync, product total, new products (7d), 14-day daily charts. |
 | `/admin/activity` | Activity/audit log. Filters: level, route, status (`400` or `4xx`), UTC date range, free text (message, item id, SKU, barcode, request id). "Show" expands metadata, `detail_json`, and the stored payload. "Export CSV" downloads the filtered set (max 100,000 rows). |
 | `/admin/sync-errors` | Rejected `/api/sync/products` calls grouped by NetSuite internal id (Celigo's traceKey): count, first/last seen, latest reason, NetSuite link, and whether the item is now in the catalog. |
+| `/admin/data-quality` | Barcode conflicts grouped by UPC, products priced $0 or less, products not seen in N days (`?days=`, default 30), the latest NetSuite compare summary, and recent price changes (`?history=<id or barcode>`). |
+| `/admin/data-quality/compare` | NetSuite compare report: upload a full item export and compare it with the catalog. Dry run. |
 | `/admin/settings` | Retention settings, row count, last prune, "Prune now". |
 | `GET /api/admin/activity/export` | CSV export; same query parameters as `/admin/activity`. Returns 401 without a session. |
+| `POST /api/admin/compare-csv` | Compare report API (multipart `file`). Returns the summary and every list as JSON. Returns 401 without a session. |
+| `GET /api/health` | Unauthenticated health summary for local monitoring. See [Health endpoint](#health-endpoint). |
 
 ## What gets logged
 
@@ -26,6 +30,44 @@ Every `api_activity` row has `route, method, status, level, message, detail_json
 | `payload_json` | Only on rejected sync calls: the request body with secret-looking keys redacted, capped at 8 KB. The `x-sync-key` header is never stored. |
 
 Successful barcode lookups are still not logged.
+
+## NetSuite compare report
+
+Upload a **full** NetSuite item export: every item that should be in the catalog, in the same CSV format the importer accepts (`internalid, Display Name, Sales Description, Item Name (Variant), Price (Variant), …, UPC Code (Variant), …, Last Modified`). Use an export without the filters of the delta saved search, otherwise items those filters drop show up as "local but not in export". The report is keyed by NetSuite internal id, with the UPC as secondary key, and writes no products.
+
+| List | Meaning |
+|------|---------|
+| Missing locally | Ids in the export with no local product. "Importable: no" means the sync and the importer would reject the row as it is (no UPC, no price, …). |
+| Local, not in export | Local products whose id isn't in the export: likely inactive or removed in NetSuite. The app never deletes these by itself. |
+| Price differences | Same id, different retail or wholesale price (delta = export − local). |
+| UPC mismatches | Same id, different UPC. A note flags "differs only by leading zeros" (usually the export was opened and saved in a spreadsheet) and when another item holds the export UPC locally. |
+| Shared UPCs | One UPC on more than one id in the export. Only one product can own a UPC locally, so these overwrite each other. |
+| No UPC / price | Rows missing a UPC (or with a placeholder such as `0`), a price, a name, or an id. |
+
+The page shows the first 200 rows of each list; "Download CSV" has all of them. UPCs are never converted to numbers, so leading zeros are kept in the downloads. A spreadsheet app may still strip them on open unless you import the column as text. Only the latest summary (counts, time, file name, admin) is stored, in `app_settings` under `netsuiteCompareLastSummary`. Every run is written to the activity log (`outcome = compare`). The limit is 10 MB, same as CSV import. About 40k rows take about a second, and the server is busy for that time (syncs arriving then wait for it). In the worst case, when nearly every row differs, the response is around 10 MB.
+
+## Price history and last seen
+
+- `product_price_history` gets a row whenever a sync (`source = sync`) or CSV import (`source = csv`) changes the retail or wholesale price of an existing product. Rows are written in the same transaction as the product update. Creates, and updates that don't change a price, write nothing. When a shared UPC moves from one item to another, the change is recorded under the new item id, because the shelf price for that barcode changed. History is never pruned. Expect a few hundred bytes per change.
+- `products.last_seen_at` (epoch ms) is set on every write from sync or CSV. The sync is a delta (only changed items are sent), so "not seen in N days" lists unchanged items too. It is a prompt to run a compare, not proof that an item is gone.
+
+## Health endpoint
+
+`GET /api/health` needs no login and returns only aggregate numbers:
+
+```json
+{"status":"ok","checks":{"db":"ok","lastSuccessfulSyncAgeMin":3,"errorRate1h":0,"errorRate24h":0.0042,"dbSizeBytes":551550976},"reasons":[],"checkedAt":"2026-11-28T17:00:00.000Z"}
+```
+
+| Status | When | HTTP |
+|--------|------|------|
+| `ok` | Database readable, recent successful sync, error rate normal. | 200 |
+| `degraded` | No successful sync for more than `HEALTH_SYNC_STALE_MINUTES` (default 180), or none recorded at all; or the sync error rate over the last hour is above `HEALTH_ERROR_RATE_THRESHOLD` (default 0.2) with at least `HEALTH_ERROR_RATE_MIN_REQUESTS` (default 20) calls. `reasons` says which. | 200 |
+| `down` | The database can't be opened or read. | 503 |
+
+Rejected calls with a bad `x-sync-key` count as errors, so a rotated key in Celigo shows up as `degraded`. Set `HEALTH_SYNC_STALE_MINUTES` longer than the quietest normal gap between syncs (overnight, weekends), or you'll get a nightly degraded/recovered pair of alerts.
+
+The endpoint is not behind the admin login, so **keep it off the internet**: the example nginx site only proxies `/api/sync/products`. The alert script calls it on `127.0.0.1:3100`. Alerting and backups: [on-prem-deployment.md §9](on-prem-deployment.md#9-monitoring-alerts-and-backups).
 
 ## Retention
 
@@ -49,3 +91,14 @@ Measured on a 528 MB copy with 1.6 M rows: about 4 s on a laptop SSD. Expect lon
 After the upgrade, the first prune will work through the backlog older than the retention window over a few hours (about 1.3 M rows took ~85 s of total prune time in testing, spread over ~300 short runs).
 
 Existing products have `created_at_ts = NULL`, so "new products (7d)" counts only products first seen after the upgrade.
+
+### Upgrading to 1.2
+
+On first start, `src/lib/db.ts` also:
+
+1. Adds `products.last_seen_at` (metadata-only) and backfills it once with `COALESCE(updated_at_ts, now)`. That is a single UPDATE of every product (about 40k rows, well under a second). Later starts skip it via an indexed check.
+2. Creates `idx_products_last_seen` and a partial `idx_products_nonpositive_price`. Both are small, built from the 40k-row products table.
+3. Creates `product_price_history` and its three indexes (empty).
+4. Creates the partial index `idx_api_activity_barcode_conflicts` (only rows with outcome `barcode_reassigned`, `merged` or `skipped_stale`). Building it scans `api_activity` once, which takes a few seconds on a large table; the index itself stays tiny.
+
+No table is rewritten. Back up first anyway (`scripts/backup-db.sh`). Price history starts empty at the upgrade.

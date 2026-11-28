@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.2.0 - unreleased
+
+Data quality and operations: find items the sync silently misses, see price changes, and get told when sync stops.
+
+### Added
+- **NetSuite compare report** (`/admin/data-quality/compare`, `POST /api/admin/compare-csv`). Upload a full NetSuite item export (the same CSV the importer accepts) to compare it with the catalog by NetSuite id, with the UPC as secondary key. Lists: in the export but missing locally, local but not in the export (likely inactive or removed), retail or wholesale price differences, UPC mismatches for the same id, UPCs shared by more than one id in the export, and rows with no UPC or price. Shows counts and the first 200 rows of each list, with a CSV download of the full list. It is a dry run: it writes no products. Only the latest summary is stored, and every run is audited. 10 MB limit, same as the importer.
+- **Data-quality page** (`/admin/data-quality`, in the nav): barcode conflicts grouped by UPC (from `barcode_reassigned`, `merged` and `skipped_stale` sync outcomes) with the item ids involved, the current holder and NetSuite links; products priced $0 or less; products not seen in N days (`?days=`, default 30); the latest compare summary; and recent price changes, filterable by NetSuite id or barcode.
+- **Price history.** New table `product_price_history`. A row is written in the same transaction as the upsert whenever a sync or CSV import changes the retail or wholesale price of an existing product (including when a shared UPC moves to another item). It is never pruned. The admin products table links each product to its history.
+- `products.last_seen_at`: set on every create, update or merge from sync or CSV.
+- **Health endpoint** `GET /api/health` (unauthenticated, aggregate numbers only): `{status: ok|degraded|down, checks: {db, lastSuccessfulSyncAgeMin, errorRate1h, errorRate24h, dbSizeBytes}, reasons, checkedAt}`. It reports `degraded` when the last successful sync is older than `HEALTH_SYNC_STALE_MINUTES` (default 180) or the 1-hour sync error rate is above `HEALTH_ERROR_RATE_THRESHOLD` (default 0.2) over at least `HEALTH_ERROR_RATE_MIN_REQUESTS` (default 20) calls. It returns HTTP 503 with `down` when the database can't be read. The dashboard shows the status.
+- `scripts/health-alert.sh`, plus an example systemd service and 5-minute timer. It posts `{"text": ...}` (or plain text for ntfy-style endpoints) to `ALERT_WEBHOOK_URL` only when the status changes. Without a webhook it only logs.
+- `scripts/backup-db.sh`, plus an example systemd service and nightly timer. It runs an online `sqlite3 .backup` and `PRAGMA quick_check`, gzips the copy, copies the screensaver logo, keeps the newest `BACKUP_KEEP` (default 14), and can rsync to `BACKUP_REMOTE`. It exits non-zero on failure. A restore procedure is in docs/on-prem-deployment.md.
+- Dashboard tiles for health and the last NetSuite compare, and a Data quality card.
+
+### Changed
+- Sync and CSV-upload activity details include `priceChangeCount`. Response bodies are unchanged.
+- The admin header switches to the full navigation bar at the `xl` breakpoint (it has eight links now). Narrower screens use the menu button.
+
+### Notes
+- First start runs a migration: it adds `products.last_seen_at` (metadata-only), backfills it once with an UPDATE of every product (to the source last-modified time, or now when that's missing), creates `product_price_history` and its indexes, and adds two small partial indexes. One of them, on `api_activity`, scans that table once. Back up the database first.
+- The sync is a delta. "Not seen in N days" therefore also lists items that simply haven't changed in NetSuite; use the compare report to tell which ones are really gone.
+- `/api/health` must stay LAN-only. The example nginx site exposes only `/api/sync/products`.
+- The backup script needs the `sqlite3` CLI (`apt install sqlite3`).
+- Previous release: `v1.1.1`
+
 ## 1.1.1 - 2026-11-28
 
 Security and data-integrity fixes from a multi-reviewer audit of the admin side.
