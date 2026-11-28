@@ -1,30 +1,39 @@
 import { NextResponse } from "next/server";
-import { appendApiActivity } from "@/lib/api-activity-repository";
+import {
+  appendApiActivity,
+  type AppendApiActivityInput,
+} from "@/lib/api-activity-repository";
 import { ProductRecord } from "@/lib/mock-products";
 import {
+  analyzeCeligoPayload,
   celigoRecordToProduct,
   describeCeligoRecordProblem,
-  parseCeligoPayload,
+  extractCeligoIdentifiers,
 } from "@/lib/celigo-mapper";
 import { normalizeImportBatch } from "@/lib/product-import-normalizer";
-import { getProductCount, upsertProducts } from "@/lib/products-repository";
+import { getProductCount, upsertProductsDetailed } from "@/lib/products-repository";
+import {
+  capturePayload,
+  elapsedMs,
+  getRequestMeta,
+  type RequestMeta,
+} from "@/lib/request-meta";
 
 const SYNC_ROUTE = "/api/sync/products";
+/** Cap on per-item detail lists stored in detail_json for batch payloads. */
+const DETAIL_LIST_CAP = 25;
 
-function logSync(
-  status: number,
-  level: "success" | "error" | "info",
-  message: string,
-  detail?: Record<string, unknown> | null,
-) {
+type LogEntry = Omit<AppendApiActivityInput, "route" | "method" | "requestId" | "clientIp" | "durationMs">;
+
+function logSync(meta: RequestMeta, entry: LogEntry) {
   try {
     appendApiActivity({
       route: SYNC_ROUTE,
       method: "POST",
-      status,
-      level,
-      message,
-      detail,
+      requestId: meta.requestId,
+      clientIp: meta.clientIp,
+      durationMs: elapsedMs(meta),
+      ...entry,
     });
   } catch {
     // Avoid breaking API responses if the activity table is unavailable.
@@ -35,6 +44,8 @@ type SyncPayload = {
   products?: ProductRecord[];
   page_of_records?: unknown[];
 };
+
+type SkippedRecord = ReturnType<typeof analyzeCeligoPayload>["skipped"][number];
 
 function hasRequiredFields(product: Partial<ProductRecord>) {
   return Boolean(
@@ -57,54 +68,83 @@ function normalizeProduct(product: ProductRecord): ProductRecord {
   };
 }
 
-function normalizePayload(body: SyncPayload): ProductRecord[] {
+function normalizePayload(body: SyncPayload): {
+  products: ProductRecord[];
+  skipped: SkippedRecord[];
+} {
   if (body.page_of_records != null) {
-    return parseCeligoPayload(body);
+    return analyzeCeligoPayload(body);
   }
   if (Array.isArray(body.products)) {
-    return body.products;
+    return { products: body.products, skipped: [] };
   }
   const single = celigoRecordToProduct(body as Record<string, unknown>);
-  if (single) return [single];
-  return [];
+  if (single) return { products: [single], skipped: [] };
+  return { products: [], skipped: [] };
 }
 
 export async function POST(request: Request) {
+  const meta = getRequestMeta(request);
+
   const syncKey = process.env.SYNC_API_KEY;
   if (syncKey) {
     const providedKey = request.headers.get("x-sync-key");
     if (providedKey !== syncKey) {
-      logSync(401, "error", "Sync rejected: invalid or missing x-sync-key");
+      // Never log the provided key; only whether one was sent.
+      logSync(meta, {
+        status: 401,
+        level: "error",
+        outcome: "unauthorized",
+        message: "Sync rejected: invalid or missing x-sync-key",
+        reason: providedKey ? "invalid x-sync-key" : "missing x-sync-key",
+      });
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
   }
 
-  let body: SyncPayload;
+  let rawBody = "";
+  let parsed: unknown;
   try {
-    body = (await request.json()) as SyncPayload;
+    rawBody = await request.text();
+    parsed = JSON.parse(rawBody);
   } catch {
-    logSync(400, "error", "Sync failed: invalid JSON body");
+    logSync(meta, {
+      status: 400,
+      level: "error",
+      outcome: "invalid_json",
+      message: "Sync failed: invalid JSON body",
+      reason: "invalid JSON",
+      payload: capturePayload(rawBody),
+      detail: { bodyBytes: Buffer.byteLength(rawBody, "utf8") },
+    });
     return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 });
   }
 
-  const products = normalizePayload(body);
+  const isObjectBody = parsed != null && typeof parsed === "object" && !Array.isArray(parsed);
+  const body = (isObjectBody ? parsed : {}) as SyncPayload;
+  const { products, skipped } = normalizePayload(body);
+
   if (products.length === 0) {
     // A single bare NetSuite record that couldn't be mapped: say which fields are missing.
     const isBareRecord =
-      body != null &&
-      typeof body === "object" &&
-      !Array.isArray(body) &&
+      isObjectBody &&
       body.page_of_records == null &&
       !Array.isArray(body.products) &&
       Object.keys(body).length > 0;
     if (isBareRecord) {
-      const problem = describeCeligoRecordProblem(body as Record<string, unknown>);
-      logSync(
-        400,
-        "error",
-        `Sync rejected: record missing required field(s): ${problem.missingFields.join(", ")}`,
-        problem,
-      );
+      const record = body as Record<string, unknown>;
+      const problem = describeCeligoRecordProblem(record);
+      const ids = extractCeligoIdentifiers(record);
+      logSync(meta, {
+        status: 400,
+        level: "error",
+        outcome: "rejected",
+        message: `Sync rejected: record missing required field(s): ${problem.missingFields.join(", ")}`,
+        reason: `missing: ${problem.missingFields.join(", ")}`,
+        ...ids,
+        detail: problem,
+        payload: capturePayload(parsed),
+      });
       return NextResponse.json(
         {
           error: `Record missing required field(s): ${problem.missingFields.join(", ")}`,
@@ -113,11 +153,30 @@ export async function POST(request: Request) {
         { status: 400 },
       );
     }
-    logSync(
-      400,
-      "error",
-      "Sync rejected: empty payload (no products or page_of_records)",
-    );
+    const onlySkipped = skipped.length === 1 ? skipped[0] : null;
+    logSync(meta, {
+      status: 400,
+      level: "error",
+      outcome: "rejected",
+      message:
+        skipped.length > 0
+          ? `Sync rejected: none of ${skipped.length} record(s) could be mapped`
+          : "Sync rejected: empty payload (no products or page_of_records)",
+      reason:
+        onlySkipped
+          ? `missing: ${onlySkipped.missingFields.join(", ")}`
+          : skipped.length > 0
+            ? "no mappable records"
+            : "empty payload",
+      itemId: onlySkipped?.itemId ?? null,
+      barcode: onlySkipped?.barcode ?? null,
+      sku: onlySkipped?.sku ?? null,
+      detail:
+        skipped.length > 0
+          ? { skippedCount: skipped.length, skipped: skipped.slice(0, DETAIL_LIST_CAP) }
+          : null,
+      payload: capturePayload(parsed),
+    });
     return NextResponse.json(
       {
         error:
@@ -131,12 +190,25 @@ export async function POST(request: Request) {
     (product) => !hasRequiredFields(product),
   );
   if (invalidProducts.length > 0) {
-    logSync(
-      400,
-      "error",
-      "Sync rejected: one or more products missing required fields",
-      { invalidCount: invalidProducts.length, batchSize: products.length },
-    );
+    const single = products.length === 1 ? products[0] : null;
+    logSync(meta, {
+      status: 400,
+      level: "error",
+      outcome: "rejected",
+      message: "Sync rejected: one or more products missing required fields",
+      reason: "products[] entries missing required fields",
+      itemId: single?.id ? String(single.id) : null,
+      barcode: single?.barcode ? String(single.barcode) : null,
+      sku: single?.sku ? String(single.sku) : null,
+      detail: {
+        invalidCount: invalidProducts.length,
+        batchSize: products.length,
+        invalidIds: invalidProducts
+          .slice(0, DETAIL_LIST_CAP)
+          .map((p) => (p?.id != null ? String(p.id) : null)),
+      },
+      payload: capturePayload(parsed),
+    });
     return NextResponse.json(
       { error: "One or more products are missing required fields" },
       { status: 400 },
@@ -145,15 +217,25 @@ export async function POST(request: Request) {
 
   const normalizedProducts = normalizeImportBatch(products.map(normalizeProduct));
   const dedupedWithinBatch = products.length - normalizedProducts.length;
+  const single = normalizedProducts.length === 1 ? normalizedProducts[0] : null;
+  const ids = single
+    ? { itemId: single.id, barcode: single.barcode, sku: single.sku }
+    : { itemId: null, barcode: null, sku: null };
 
-  let count: number;
+  let result: ReturnType<typeof upsertProductsDetailed>;
   try {
-    count = upsertProducts(normalizedProducts);
+    result = upsertProductsDetailed(normalizedProducts);
   } catch (err) {
     const message =
       err instanceof Error ? err.message : "Unknown error during upsert";
-    logSync(500, "error", "Sync failed: database error during upsert", {
-      message,
+    logSync(meta, {
+      status: 500,
+      level: "error",
+      outcome: "db_error",
+      message: "Sync failed: database error during upsert",
+      reason: message,
+      ...ids,
+      detail: { message, batchSize: normalizedProducts.length },
     });
     return NextResponse.json(
       { error: "Failed to persist products" },
@@ -161,13 +243,37 @@ export async function POST(request: Request) {
     );
   }
 
+  const count = result.total;
   const totalProducts = getProductCount();
-  logSync(200, "success", `Upserted ${count} product(s)`, {
-    upsertedCount: count,
-    totalProducts,
-    batchSize: normalizedProducts.length,
-    originalBatchSize: products.length,
-    dedupedWithinBatch,
+  const singleOutcome = single ? result.outcomes[0]?.outcome : null;
+  const message = single
+    ? `${singleOutcome === "created" ? "Created" : "Updated"} product ${single.id}`
+    : `Upserted ${count} product(s): ${result.created} new, ${result.updated + result.merged} updated`;
+  logSync(meta, {
+    status: 200,
+    level: "success",
+    outcome: singleOutcome ?? "batch",
+    message,
+    ...ids,
+    detail: {
+      upsertedCount: count,
+      createdCount: result.created,
+      updatedCount: result.updated,
+      mergedCount: result.merged,
+      totalProducts,
+      batchSize: normalizedProducts.length,
+      originalBatchSize: products.length,
+      dedupedWithinBatch,
+      ...(single ? {} : {
+        createdIds: result.outcomes
+          .filter((o) => o.outcome === "created")
+          .slice(0, DETAIL_LIST_CAP)
+          .map((o) => o.id),
+      }),
+      ...(skipped.length > 0
+        ? { skippedCount: skipped.length, skipped: skipped.slice(0, DETAIL_LIST_CAP) }
+        : {}),
+    },
   });
 
   return NextResponse.json(
@@ -176,6 +282,9 @@ export async function POST(request: Request) {
       upsertedCount: count,
       totalProducts,
       dedupedWithinBatch,
+      // Additive fields (older clients ignore them).
+      createdCount: result.created,
+      updatedCount: result.updated + result.merged,
     },
     { status: 200 },
   );

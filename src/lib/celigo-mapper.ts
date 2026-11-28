@@ -50,6 +50,60 @@ export function describeCeligoRecordProblem(record: CeligoRecord): {
 }
 
 /**
+ * Best-effort identifiers from a raw record, for audit logging even when the
+ * record can't be mapped (Celigo's error CSV keys rows by NetSuite internal id).
+ */
+export function extractCeligoIdentifiers(record: CeligoRecord): {
+  itemId: string | null;
+  barcode: string | null;
+  sku: string | null;
+} {
+  const itemId = getString(record, "internalId", "internalid", "internal_id", "id");
+  const barcode = getString(record, "UPC Code (Variant)", "upcCode", "barcode", "UPC", "upc");
+  const sku = getString(record, "Item Name (Variant)", "itemName", "sku", "Item Name");
+  return { itemId: itemId || null, barcode: barcode || null, sku: sku || null };
+}
+
+/** Like parseCeligoPayload, but also reports records that were skipped and why. */
+export function analyzeCeligoPayload(body: unknown): {
+  products: ProductRecord[];
+  skipped: { itemId: string | null; barcode: string | null; sku: string | null; missingFields: string[] }[];
+} {
+  const products: ProductRecord[] = [];
+  const skipped: {
+    itemId: string | null;
+    barcode: string | null;
+    sku: string | null;
+    missingFields: string[];
+  }[] = [];
+  if (body == null || typeof body !== "object") return { products, skipped };
+  const payload = body as { page_of_records?: unknown[]; products?: unknown[] };
+  const records = payload.page_of_records ?? payload.products;
+  if (!Array.isArray(records)) return { products, skipped };
+  for (const item of records) {
+    const container = item && typeof item === "object" ? (item as Record<string, unknown>) : null;
+    const rawRecord =
+      container && container.record && typeof container.record === "object"
+        ? (container.record as CeligoRecord)
+        : (container as CeligoRecord | null);
+    if (!rawRecord) {
+      skipped.push({ itemId: null, barcode: null, sku: null, missingFields: ["record"] });
+      continue;
+    }
+    const product = celigoRecordToProduct(rawRecord);
+    if (product) {
+      products.push(product);
+    } else {
+      skipped.push({
+        ...extractCeligoIdentifiers(rawRecord),
+        missingFields: describeCeligoRecordProblem(rawRecord).missingFields,
+      });
+    }
+  }
+  return { products, skipped };
+}
+
+/**
  * Map a single Celigo/NetSuite export record to our ProductRecord.
  * Supports field names from "Price Checker Item Export" Saved Search.
  */

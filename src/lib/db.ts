@@ -123,4 +123,88 @@ db.exec(`
   );
 `);
 
+/** Add a column only if it is missing (idempotent; ALTER TABLE ADD COLUMN is metadata-only in SQLite). */
+function addColumnIfMissing(table: string, column: string, type: string) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (cols.some((c) => c.name === column)) return;
+  try {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  } catch (err) {
+    // Another process (e.g. a parallel build worker) may have added it first.
+    if (!(err instanceof Error && /duplicate column/i.test(err.message))) throw err;
+  }
+}
+
+// Migration: first-seen timestamp so "new products" can be distinguished from updates.
+// Rows that existed before this column was added stay NULL (unknown creation time).
+addColumnIfMissing("products", "created_at_ts", "INTEGER");
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_products_created_ts
+  ON products(created_at_ts) WHERE created_at_ts IS NOT NULL;
+`);
+
+// Migration: structured observability columns on api_activity.
+// All nullable so existing rows are untouched; no table rewrite.
+addColumnIfMissing("api_activity", "request_id", "TEXT");
+addColumnIfMissing("api_activity", "duration_ms", "INTEGER");
+addColumnIfMissing("api_activity", "client_ip", "TEXT");
+addColumnIfMissing("api_activity", "actor", "TEXT");
+addColumnIfMissing("api_activity", "outcome", "TEXT");
+addColumnIfMissing("api_activity", "item_id", "TEXT");
+addColumnIfMissing("api_activity", "barcode", "TEXT");
+addColumnIfMissing("api_activity", "sku", "TEXT");
+addColumnIfMissing("api_activity", "reason", "TEXT");
+addColumnIfMissing("api_activity", "payload_json", "TEXT");
+
+// Filter indexes. On a large existing table each CREATE INDEX is a one-time scan.
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_api_activity_level_created
+  ON api_activity(level, created_at);
+`);
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_api_activity_route_level_created
+  ON api_activity(route, level, created_at);
+`);
+// Partial index: legacy rows have NULL item_id, so this stays small.
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_api_activity_item_created
+  ON api_activity(item_id, created_at) WHERE item_id IS NOT NULL;
+`);
+
+// Daily rollup so history survives retention pruning of raw rows.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS api_activity_daily (
+    day TEXT NOT NULL,
+    route TEXT NOT NULL,
+    level TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    total_duration_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, route, level)
+  );
+`);
+
+// One-time backfill of the daily rollup from existing raw rows (guarded by a flag
+// so it only scans api_activity once, in the same transaction that sets the flag).
+{
+  const flagKey = "activityDailyBackfilledAt";
+  const getFlag = db.prepare(`SELECT 1 FROM app_settings WHERE key = ?`);
+  if (!getFlag.get(flagKey)) {
+    // IMMEDIATE takes the write lock up front; re-check the flag inside it so two
+    // processes starting together never double-count.
+    db.transaction(() => {
+      if (getFlag.get(flagKey)) return;
+      db.exec(`
+        INSERT INTO api_activity_daily (day, route, level, count, total_duration_ms)
+        SELECT substr(created_at, 1, 10), route, level, COUNT(*), COALESCE(SUM(duration_ms), 0)
+        FROM api_activity
+        GROUP BY substr(created_at, 1, 10), route, level
+      `);
+      db.prepare(`INSERT INTO app_settings (key, value) VALUES (?, ?)`).run(
+        flagKey,
+        new Date().toISOString(),
+      );
+    }).immediate();
+  }
+}
+
 export default db;

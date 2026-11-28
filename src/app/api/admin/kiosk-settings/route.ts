@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { appendApiActivity } from "@/lib/api-activity-repository";
+import { getAdminContext, logAdminAction, type AdminContext } from "@/lib/admin-audit";
 import {
   getKioskIdleResetMs,
   isKioskBalloonsEnabled,
@@ -12,16 +12,14 @@ import {
 const ROUTE = "/api/admin/kiosk-settings";
 
 function logUpdate(
+  ctx: AdminContext,
   status: number,
   level: "success" | "error" | "info",
   message: string,
   detail?: Record<string, unknown> | null,
+  extra?: { outcome?: string; reason?: string },
 ) {
-  try {
-    appendApiActivity({ route: ROUTE, method: "POST", status, level, message, detail });
-  } catch {
-    // best-effort
-  }
+  logAdminAction(ctx, { route: ROUTE, method: "POST", status, level, message, detail, ...extra });
 }
 
 export async function GET() {
@@ -33,12 +31,13 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  const ctx = await getAdminContext(request);
   let body: unknown;
 
   try {
     body = await request.json();
   } catch {
-    logUpdate(400, "error", "Kiosk settings update failed: invalid JSON body");
+    logUpdate(ctx, 400, "error", "Kiosk settings update failed: invalid JSON body");
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
@@ -71,7 +70,7 @@ export async function POST(request: Request) {
     idleResetMs < 5_000 ||
     idleResetMs > 3_600_000
   ) {
-    logUpdate(400, "error", "Kiosk settings update failed: invalid value");
+    logUpdate(ctx, 400, "error", "Kiosk settings update failed: invalid value");
     return NextResponse.json(
       {
         error:
@@ -81,14 +80,20 @@ export async function POST(request: Request) {
     );
   }
 
+  const previous = {
+    screensaverEnabled: isKioskScreensaverEnabled(),
+    idleResetMs: getKioskIdleResetMs(),
+    balloonsEnabled: isKioskBalloonsEnabled(),
+  };
   setKioskScreensaverEnabled(screensaverEnabled);
   setKioskIdleResetMs(Math.round(idleResetMs));
   setKioskBalloonsEnabled(balloonsEnabled);
-  logUpdate(200, "success", "Kiosk screensaver setting updated", {
+  logUpdate(ctx, 200, "success", "Kiosk screensaver setting updated", {
     screensaverEnabled,
     idleResetMs: Math.round(idleResetMs),
     balloonsEnabled,
-  });
+    previous,
+  }, { outcome: "updated" });
 
   return NextResponse.json({
     success: true,
