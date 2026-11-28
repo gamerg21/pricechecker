@@ -217,6 +217,7 @@ Configure in `/opt/pricechecker/.env`:
 |----------|---------|
 | `ALERT_WEBHOOK_URL` | Incoming-webhook URL. When unset, transitions are only logged to the journal. |
 | `ALERT_WEBHOOK_FORMAT` | `json` (default) sends `{"text":"…"}`, which works with Slack-compatible webhooks: Slack, Mattermost, Rocket.Chat, Discord (append `/slack` to the Discord webhook URL), and Microsoft Teams incoming webhooks. `text` sends the message as a plain-text body, which is what ntfy-style endpoints expect (`ALERT_WEBHOOK_URL=https://ntfy.example/price-checker`). |
+| `ALERT_AUTH_TOKEN` | Optional. Sent as `Authorization: Bearer <token>`, e.g. an ntfy access token (`tk_…`) for a topic that requires login. With `text` format, ntfy alerts also get a title, priority (urgent when down) and tags. |
 | `ALERT_NAME` | Label at the start of each message (default `price-checker@<hostname>`). |
 | `HEALTH_URL` | Defaults to `http://127.0.0.1:3100/api/health`. |
 

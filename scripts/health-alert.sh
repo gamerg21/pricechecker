@@ -11,6 +11,8 @@
 #                         endpoint, Teams incoming webhooks).
 #                         text: plain-text body, for ntfy-style endpoints
 #                         (e.g. https://ntfy.example/your-topic).
+#   ALERT_AUTH_TOKEN      optional; sent as "Authorization: Bearer <token>" (e.g. an
+#                         ntfy access token for a protected topic). Never logged.
 #   ALERT_NAME            label in the message (default: price-checker@<hostname>)
 #   ALERT_STATE_FILE      last known status (default: $STATE_DIRECTORY/health-status,
 #                         else /tmp/price-checker-health-status)
@@ -23,6 +25,7 @@ set -euo pipefail
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:3100/api/health}"
 ALERT_WEBHOOK_URL="${ALERT_WEBHOOK_URL:-}"
 ALERT_WEBHOOK_FORMAT="${ALERT_WEBHOOK_FORMAT:-json}"
+ALERT_AUTH_TOKEN="${ALERT_AUTH_TOKEN:-}"
 ALERT_NAME="${ALERT_NAME:-price-checker@$(hostname -s 2>/dev/null || hostname)}"
 if [[ -n "${ALERT_STATE_FILE:-}" ]]; then
   STATE_FILE="$ALERT_STATE_FILE"
@@ -86,9 +89,16 @@ if [[ -z "$ALERT_WEBHOOK_URL" ]]; then
   exit 0
 fi
 
+headers=()
 if [[ "$ALERT_WEBHOOK_FORMAT" == "text" ]]; then
   content_type="text/plain; charset=utf-8"
   payload="$message"
+  # ntfy reads these headers; other plain-text endpoints ignore them.
+  case "$status" in
+    ok) headers+=(-H "Title: Price checker recovered" -H "Tags: white_check_mark" -H "Priority: default") ;;
+    degraded) headers+=(-H "Title: Price checker degraded" -H "Tags: warning" -H "Priority: high") ;;
+    down) headers+=(-H "Title: Price checker DOWN" -H "Tags: rotating_light" -H "Priority: urgent") ;;
+  esac
 else
   content_type="application/json"
   # JSON-escape: backslashes, quotes, and drop control characters.
@@ -96,7 +106,15 @@ else
   payload="{\"text\":\"${escaped}\"}"
 fi
 
-if curl -sS --fail --max-time 15 -X POST -H "Content-Type: ${content_type}" \
+if [[ -n "$ALERT_AUTH_TOKEN" ]]; then
+  # Passed via a curl config on stdin so the token never appears in the process list.
+  auth_config="header = \"Authorization: Bearer ${ALERT_AUTH_TOKEN}\""
+else
+  auth_config=""
+fi
+
+if printf '%s\n' "$auth_config" | curl -sS --fail --max-time 15 -K - -X POST \
+  -H "Content-Type: ${content_type}" ${headers[@]+"${headers[@]}"} \
   --data-binary "$payload" "$ALERT_WEBHOOK_URL" >/dev/null; then
   log "alert sent: ${message}"
   echo "$status" >"$STATE_FILE"
