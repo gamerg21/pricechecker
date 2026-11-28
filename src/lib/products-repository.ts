@@ -294,13 +294,9 @@ export function upsertProductsDetailed(
         updateByIdStmt.run(row);
         // The barcode's shelf price moves from the deleted holder's price to the incoming one.
         recordPriceChange(existingByBarcode, product);
-        // The incoming item's own price change, logged against its previous barcode,
-        // unless it is the same old -> new transition already recorded above.
-        const sameTransition =
-          existingById.barcode === existingByBarcode.barcode &&
-          samePrice(existingById.price, existingByBarcode.price) &&
-          samePrice(existingById.wholesale_price, existingByBarcode.wholesale_price);
-        if (!sameTransition) recordPriceChange(existingById, product, existingById.barcode);
+        // The incoming item's own price change, logged against its previous barcode
+        // (always a different barcode from the holder's, so the two rows never repeat).
+        recordPriceChange(existingById, product, existingById.barcode);
         record(product, "merged", existingByBarcode.id);
         continue;
       }

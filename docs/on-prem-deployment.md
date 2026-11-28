@@ -317,10 +317,13 @@ If step 3 printed ABORT, some live files moved and at least one did not. The fil
 
 ```bash
 DATA=/opt/pricechecker/data
-ROLLBACK=/opt/pricechecker/data/pre-restore-...   # the directory step 3 created
+# Same shell as step 3: $ROLLBACK is already set and is kept. New shell: set it from
+#   ls -d /opt/pricechecker/data/pre-restore-*
+ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
 (
   set -euo pipefail
   : "${DATA:?}" "${ROLLBACK:?}"
+  [ -d "$ROLLBACK" ] || { echo "STOP: $ROLLBACK is not a directory; set ROLLBACK first"; exit 1; }
   systemctl is-active --quiet price-checker && { echo "STOP: the app is running"; exit 1; }
   shopt -s nullglob
   for f in "$ROLLBACK"/price-checker.db*; do
@@ -330,6 +333,8 @@ ROLLBACK=/opt/pricechecker/data/pre-restore-...   # the directory step 3 created
     [ -e "$DATA/$name" ] && [ ! -e "$f" ] || { echo "STOP: moving $name failed"; exit 1; }
   done
   [ -e "$DATA/price-checker.db" ] || { echo "STOP: no price-checker.db in $DATA"; exit 1; }
+  left=("$ROLLBACK"/price-checker.db*)
+  [ ${#left[@]} -eq 0 ] || { echo "STOP: files still in $ROLLBACK: ${left[*]}"; exit 1; }
   ls -la "$DATA"
   systemctl start price-checker
   echo "OK: original files back in place; app started"
@@ -341,11 +346,13 @@ ROLLBACK=/opt/pricechecker/data/pre-restore-...   # the directory step 3 created
 Use this only after step 4 installed the restored file, to return to the database as it was before the restore. In a new shell, find the rollback directory with `ls -d /opt/pricechecker/data/pre-restore-*`. The block sets the restored files aside (never deletes them), moves every original back, and starts the app only if all of that succeeded. On any failure it stops with the app stopped, so SQLite never opens a database beside the wrong `-wal`.
 
 ```bash
-DATA=/opt/pricechecker/data                        # set both explicitly: a new shell has neither
-ROLLBACK=/opt/pricechecker/data/pre-restore-...   # from: ls -d /opt/pricechecker/data/pre-restore-*
+DATA=/opt/pricechecker/data
+# Kept if already set in this shell; otherwise set it from: ls -d /opt/pricechecker/data/pre-restore-*
+ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
 (
   set -euo pipefail
   : "${DATA:?}" "${ROLLBACK:?}"
+  [ -d "$ROLLBACK" ] || { echo "STOP: $ROLLBACK is not a directory; set ROLLBACK first"; exit 1; }
   systemctl stop price-checker
   systemctl is-active --quiet price-checker && { echo "STOP: the app did not stop"; exit 1; }
   [ -e "$ROLLBACK/price-checker.db" ] || { echo "STOP: no pre-restore database in $ROLLBACK"; exit 1; }
