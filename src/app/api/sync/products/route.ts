@@ -327,6 +327,7 @@ export async function POST(request: Request) {
       // Additive fields (older clients ignore them).
       createdCount: result.created,
       updatedCount: result.updated + result.merged + result.barcode_reassigned,
+      skippedStaleCount: result.skipped_stale,
     },
     { status: 200 },
   );

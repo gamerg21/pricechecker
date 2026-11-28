@@ -206,9 +206,12 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
         // The barcode belongs to another item. The incoming record wins only when it is
         // at least as new as BOTH stored rows it would overwrite (its own row and the
         // barcode holder). Compare parsed timestamps, not raw US-format strings.
-        // Unparseable timestamps count as oldest. (Records with no Last Modified at
-        // all get the import time in the mapper, so they count as newest.)
-        const incomingTs = row.updatedAtTs ?? -Infinity;
+        // Unparseable timestamps, and records with no source last-modified date,
+        // count as oldest.
+        // A record with no source timestamp can't prove it's newer: never let it
+        // displace another item.
+        const incomingTs =
+          product.updatedAtFromSource === false ? -Infinity : (row.updatedAtTs ?? -Infinity);
         const newestStoredTs = Math.max(
           existingByBarcode.updated_at_ts ?? -Infinity,
           existingById.updated_at_ts ?? -Infinity,
@@ -233,7 +236,9 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
         // A different item id already owns this barcode (shared UPC in NetSuite).
         // Only take it over with data at least as new, so two items sharing a UPC
         // don't overwrite each other with stale data on alternating syncs.
-        if ((row.updatedAtTs ?? -Infinity) < (existingByBarcode.updated_at_ts ?? -Infinity)) {
+        const incomingTs =
+          product.updatedAtFromSource === false ? -Infinity : (row.updatedAtTs ?? -Infinity);
+        if (product.updatedAtFromSource === false || incomingTs < (existingByBarcode.updated_at_ts ?? -Infinity)) {
           record(product, "skipped_stale", existingByBarcode.id);
           continue;
         }

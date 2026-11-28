@@ -28,10 +28,12 @@ function getOptionalNumber(record: CeligoRecord, ...keys: string[]): number | nu
     if (typeof v === "number" && Number.isFinite(v)) return v;
     if (typeof v === "string") {
       const t = v.trim();
-      // Reject malformed values ("1.2.3", "1e2", "N/A") instead of guessing a price.
-      if (!AMOUNT_PATTERN.test(t)) continue;
+      if (!t) continue; // blank: try the next field
+      // A present but malformed value ("1.2.3", "1e2", "N/A") rejects the record
+      // rather than silently falling back to a different price field.
+      if (!AMOUNT_PATTERN.test(t)) return null;
       const n = Number(t.replace(/[$,\s]/g, ""));
-      if (Number.isFinite(n)) return n;
+      return Number.isFinite(n) ? n : null;
     }
   }
   return null;
@@ -59,7 +61,8 @@ export function describeCeligoRecordProblem(record: CeligoRecord): {
   if (
     !getString(record, "Display Name", "displayName", "name", "Item Name (Variant)", "Item Name", "itemName", "itemid", "sku")
   ) missingFields.push("name");
-  if (getOptionalNumber(record, ...PRICE_KEYS) == null) missingFields.push("price");
+  const price = getOptionalNumber(record, ...PRICE_KEYS);
+  if (price == null || price < 0) missingFields.push("price");
   return { missingFields, receivedKeys: Object.keys(record).slice(0, 50) };
 }
 
@@ -175,7 +178,7 @@ export function celigoRecordToProduct(record: CeligoRecord): ProductRecord | nul
     getString(record, "Images", "images", "imageUrl", "image_url", "dataURI", "dataUrl") ||
     "";
 
-  const updatedAt =
+  const sourceUpdatedAt =
     getString(
       record,
       "Last Modified",
@@ -185,9 +188,11 @@ export function celigoRecordToProduct(record: CeligoRecord): ProductRecord | nul
       "modified",
       "updatedAt",
       "updated_at"
-    ) || defaultUpdatedAt();
+    );
+  const updatedAt = sourceUpdatedAt || defaultUpdatedAt();
 
-  if (!id || !barcode || !name || price == null) {
+  // Negative retail prices are rejected along with missing/malformed ones.
+  if (!id || !barcode || !name || price == null || price < 0) {
     return null;
   }
 
@@ -201,7 +206,8 @@ export function celigoRecordToProduct(record: CeligoRecord): ProductRecord | nul
     wholesalePrice: wholesalePrice,
     currency: defaultCurrency,
     imageUrl: imageUrl || "",
-    updatedAt: updatedAt || defaultUpdatedAt(),
+    updatedAt,
+    updatedAtFromSource: Boolean(sourceUpdatedAt),
   };
 }
 

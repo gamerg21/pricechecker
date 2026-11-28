@@ -26,7 +26,10 @@ class LoginThrottled extends CredentialsSignin {
  * read the same failure count and each get a password guess. Single process, so an
  * in-memory map is enough.
  */
-const inFlight = new Map<string, number>();
+// Kept on globalThis: the login page's server action and the credentials route can
+// be bundled separately, each with its own copy of this module.
+const globalForLogin = globalThis as typeof globalThis & { __adminLoginInFlight?: Map<string, number> };
+const inFlight = (globalForLogin.__adminLoginInFlight ??= new Map<string, number>());
 function reserve(keys: string[]): () => void {
   for (const k of keys) inFlight.set(k, (inFlight.get(k) ?? 0) + 1);
   return () => {
@@ -112,6 +115,20 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
           }
         } finally {
           release();
+        }
+
+        // Re-read the account: if the password changed (or the user was removed) while
+        // bcrypt ran, the session would be refused, so don't record a success.
+        const current = findUserByUsername(username);
+        if (!current || current.password_hash !== user.password_hash) {
+          logLogin(meta, username, {
+            status: 401,
+            level: "error",
+            outcome: "login_rejected",
+            message: `Admin login rejected for "${username}": account changed during sign-in`,
+            reason: "account changed during sign-in",
+          });
+          return null;
         }
 
         logLogin(meta, username, {

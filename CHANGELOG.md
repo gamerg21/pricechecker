@@ -15,10 +15,10 @@ Security and data-integrity fixes from a multi-reviewer audit of the admin side.
 - Admin audit rows (successful sign-ins, user and settings changes, imports) are kept at least 365 days regardless of the activity retention setting. Failed and throttled sign-ins follow the normal error retention.
 
 ### Fixed
-- A record with a missing or malformed retail price (blank, `N/A`, `1.2.3`, `1e2`) is rejected with reason `missing: price` instead of being stored as $0.00 or a misread amount. An explicit 0 from the source is still accepted. CSV rows with a blank price are now skipped instead of imported at $0.
+- A record with a missing, malformed (blank, `N/A`, `1.2.3`, `1e2`) or negative retail price is rejected with reason `missing: price` instead of being stored as $0.00 or a misread amount. An explicit 0 from the source is still accepted. CSV rows with a blank price are now skipped instead of imported at $0.
 - Sign-in audit rows record the real request duration (an earlier 1.1.1 build recorded a bogus value).
 - When an incoming record's barcode belongs to a different item id, the sync logs a distinct `barcode_reassigned` outcome with the displaced item id instead of a plain "updated".
-- Shared-barcode conflicts never let older data overwrite newer data: an incoming record must be at least as new as every stored row it would replace, otherwise it is logged as `skipped_stale` and nothing changes. Newer records are logged as `merged` or `barcode_reassigned` with the displaced id. `upsertedCount` no longer counts skipped records.
+- Shared-barcode conflicts never let older data overwrite newer data: an incoming record must be at least as new as every stored row it would replace, otherwise it is logged as `skipped_stale` and nothing changes. Newer records are logged as `merged` or `barcode_reassigned` with the displaced id. Records with no source last-modified date never displace another item. `upsertedCount` no longer counts skipped records; sync and CSV responses include `skippedStaleCount`, shown on the CSV import page.
 
 ### Notes
 - After upgrading, existing admin sessions end and admins sign in again once. Changing your own password also signs you out.

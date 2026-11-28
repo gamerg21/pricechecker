@@ -9,6 +9,12 @@ export type ProductRecord = {
   currency: "USD";
   imageUrl: string;
   updatedAt: string;
+  /**
+   * false when the source record had no last-modified date and `updatedAt` is the
+   * import time. Such records can't prove they're newer, so they never displace
+   * another item's barcode. Not stored.
+   */
+  updatedAtFromSource?: boolean;
 };
 
 export const mockProducts: ProductRecord[] = [
