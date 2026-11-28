@@ -235,8 +235,7 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
         // A different item id already owns this barcode (shared UPC in NetSuite).
         // Only take it over with data at least as new, so two items sharing a UPC
         // don't overwrite each other with stale data on alternating syncs.
-        const incomingTs =
-          product.updatedAtFromSource === false ? -Infinity : (row.updatedAtTs ?? -Infinity);
+        const incomingTs = row.updatedAtTs ?? -Infinity;
         if (product.updatedAtFromSource === false || incomingTs < (existingByBarcode.updated_at_ts ?? -Infinity)) {
           record(product, "skipped_stale", existingByBarcode.id);
           continue;
