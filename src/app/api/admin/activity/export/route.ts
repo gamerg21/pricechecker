@@ -1,6 +1,7 @@
 import { adminApiGuard, getAdminContext, logAdminAction } from "@/lib/admin-audit";
 import { parseActivityFilters } from "@/lib/activity-filters";
 import { listApiActivityChunk, type ApiActivityRecord } from "@/lib/api-activity-repository";
+import { csvCell } from "@/lib/csv-writer";
 
 export const dynamic = "force-dynamic";
 
@@ -28,14 +29,6 @@ const COLUMNS: [string, (r: ApiActivityRecord) => unknown][] = [
   ["payload", (r) => r.payload],
   ["id", (r) => r.id],
 ];
-
-function csvCell(value: unknown): string {
-  if (value == null) return "";
-  let s = String(value);
-  // Neutralize spreadsheet formula injection from attacker-controlled payload text.
-  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
-  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
 
 export async function GET(request: Request) {
   const denied = await adminApiGuard();

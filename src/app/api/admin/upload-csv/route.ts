@@ -5,13 +5,13 @@ import {
   logAdminAction,
   type AdminContext,
 } from "@/lib/admin-audit";
-import { parseCsv, rowToRecord } from "@/lib/csv-parser";
+import { MAX_CSV_UPLOAD_BYTES, parseCsv, rowToRecord } from "@/lib/csv-parser";
 import { celigoRecordToProduct } from "@/lib/celigo-mapper";
 import { normalizeImportBatch } from "@/lib/product-import-normalizer";
 import { getProductCount, upsertProductsDetailed } from "@/lib/products-repository";
 
 const ROUTE = "/api/admin/upload-csv";
-const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
+const MAX_FILE_SIZE = MAX_CSV_UPLOAD_BYTES;
 
 function logUpload(
   ctx: AdminContext,
@@ -110,13 +110,15 @@ export async function POST(request: Request) {
   let createdCount = 0;
   let updatedCount = 0;
   let skippedStaleCount = 0;
+  let priceChangeCount = 0;
   let barcodeConflicts: { id: string; barcode: string; displacedId?: string; outcome: string }[] = [];
   try {
-    const result = upsertProductsDetailed(normalizedProducts);
+    const result = upsertProductsDetailed(normalizedProducts, { source: "csv" });
     count = result.total;
     createdCount = result.created;
     updatedCount = result.updated + result.merged + result.barcode_reassigned;
     skippedStaleCount = result.skipped_stale;
+    priceChangeCount = result.price_changes;
     barcodeConflicts = result.outcomes
       .filter((o) => o.displacedId)
       .map(({ id, barcode, displacedId, outcome }) => ({ id, barcode, displacedId, outcome }));
@@ -137,6 +139,7 @@ export async function POST(request: Request) {
     upsertedCount: count,
     createdCount,
     updatedCount,
+    priceChangeCount,
     skippedRows: skipped,
     skippedStaleCount,
     dedupedWithinBatch,

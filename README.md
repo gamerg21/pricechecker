@@ -111,7 +111,9 @@ Optional security:
 - `/admin` — sync health dashboard (24h ok/error, error rate, last successful sync, new products).
 - `/admin/activity` — filterable, paginated activity/audit log with CSV export.
 - `/admin/sync-errors` — rejected NetSuite items grouped by internal id, with reasons.
+- `/admin/data-quality` — barcode conflicts, $0 prices, products not seen in N days, price history, and the NetSuite compare report (`/admin/data-quality/compare`: upload a full export to find items the sync never sent or that were removed in NetSuite).
 - `/admin/settings` — activity log retention.
+- `GET /api/health` — unauthenticated, LAN-only health summary (`ok` / `degraded` / `down`). Alerting (`scripts/health-alert.sh`) and nightly backups (`scripts/backup-db.sh`) with systemd examples: [docs/on-prem-deployment.md](docs/on-prem-deployment.md#9-monitoring-alerts-and-backups).
 
 Sync responses now also include `createdCount` / `updatedCount` (additive). Details,
 schema, and retention behavior: [docs/admin-observability.md](docs/admin-observability.md).

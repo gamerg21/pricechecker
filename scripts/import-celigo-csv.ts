@@ -160,7 +160,7 @@ try {
 
   let n: number;
   try {
-    n = upsertProducts(normalizedProducts);
+    n = upsertProducts(normalizedProducts, { source: "csv" });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     logImport(500, "error", "CSV import failed: database error during upsert", {

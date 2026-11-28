@@ -138,7 +138,7 @@ export function UploadClient() {
                 Drop a CSV file here, or click to browse
               </p>
               <p className="mt-1 text-xs text-slate-500">
-                Accepts NetSuite/Celigo export format (max 10 MB)
+                Accepts NetSuite/Celigo export format (max 9 MB)
               </p>
             </>
           )}

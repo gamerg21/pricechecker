@@ -210,19 +210,20 @@ export function AdminProductsClient() {
                     </th>
                   );
                 })}
+                <th className="p-2 font-semibold text-slate-600">History</th>
               </tr>
             </thead>
             <tbody>
               {loading && products.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="p-6 text-center text-slate-500">
+                  <td colSpan={7} className="p-6 text-center text-slate-500">
                     Loading…
                   </td>
                 </tr>
               ) : null}
               {!loading && products.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="p-6 text-center text-slate-500">
+                  <td colSpan={7} className="p-6 text-center text-slate-500">
                     No products match this search.
                   </td>
                 </tr>
@@ -248,6 +249,14 @@ export function AdminProductsClient() {
                   </td>
                   <td className="p-2">
                     {new Date(product.updatedAt).toLocaleString()}
+                  </td>
+                  <td className="p-2">
+                    <a
+                      href={`/admin/data-quality?history=${encodeURIComponent(product.id)}#price-history`}
+                      className="text-xs font-semibold text-sky-700 underline-offset-2 hover:underline"
+                    >
+                      Prices
+                    </a>
                   </td>
                 </tr>
               ))}

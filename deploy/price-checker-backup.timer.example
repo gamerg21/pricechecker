@@ -1,0 +1,15 @@
+# Example: run the backup nightly.
+# Install as /etc/systemd/system/price-checker-backup.timer
+
+[Unit]
+Description=Nightly Price Checker SQLite backup
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=15min
+# Run at next boot if the VM was off at the scheduled time.
+Persistent=true
+Unit=price-checker-backup.service
+
+[Install]
+WantedBy=timers.target

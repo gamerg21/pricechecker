@@ -1,6 +1,7 @@
 import type { ProductRecord } from "@/lib/mock-products";
 
-function isPlaceholderBarcode(barcode: string): boolean {
+/** Empty, "0" or "NO UPC": not a real barcode. */
+export function isPlaceholderBarcode(barcode: string): boolean {
   const normalized = barcode.trim().toUpperCase();
   return normalized.length === 0 || normalized === "0" || normalized === "NO UPC";
 }

@@ -296,6 +296,7 @@ export async function POST(request: Request) {
       mergedCount: result.merged,
       barcodeReassignedCount: result.barcode_reassigned,
       skippedStaleCount: result.skipped_stale,
+      priceChangeCount: result.price_changes,
       ...(singleResult?.displacedId ? { displacedId: singleResult.displacedId } : {}),
       ...(!single && conflicts.length
         ? {

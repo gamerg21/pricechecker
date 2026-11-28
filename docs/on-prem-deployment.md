@@ -146,7 +146,7 @@ UFW ships on Ubuntu; on Debian install if needed: `sudo apt install ufw`.
 ### Service user, data, and backups
 
 - Run the app as a **non-root** user under **systemd** (see [deploy/price-checker.service.example](../deploy/price-checker.service.example)).
-- **Backup** the SQLite file (`data/*.db`) on a schedule.
+- **Backup** the SQLite file on a schedule: see [§9](#9-monitoring-alerts-and-backups) for the nightly backup timer and the restore procedure.
 
 ### Admin UI (`/admin`)
 
@@ -166,7 +166,7 @@ After `npm run build`, run `npm run start` (or the systemd unit) so Node listens
 3. **WAN (HTTPS):** POST to `https://<public-host>/api/sync/products` with JSON body—expect `401` when the header is missing or wrong (`503` if `SYNC_API_KEY` is not configured); with key, expect `200` and `upsertedCount`.
 4. **Celigo:** Run the flow, then open `/admin/products` or scan a barcode on `/`.
 
-## 8. Quick sync test (curl)
+## 8. Quick sync test (curl) and health check
 
 ```bash
 curl -X POST "https://<public-host>/api/sync/products" \
@@ -176,3 +176,220 @@ curl -X POST "https://<public-host>/api/sync/products" \
 ```
 
 On LAN only (no TLS): use `http://<VM-IP>:3100` instead of `https://<public-host>`.
+
+Health (on the VM itself; this endpoint is not exposed through nginx):
+
+```bash
+curl -s http://127.0.0.1:3100/api/health
+```
+
+## 9. Monitoring, alerts, and backups
+
+### Health endpoint (LAN only)
+
+`GET /api/health` returns `ok`, `degraded` (stale sync or high sync error rate) or `down` (HTTP 503, database unreadable). It needs no login but contains only aggregate numbers. Details and thresholds: [admin-observability.md](admin-observability.md#health-endpoint).
+
+nginx in the example config exposes **only** `/api/sync/products` to the internet. Keep it that way. If you enable the optional full-site `location /` block, add `location /api/health { deny all; }` to that public server block too, or restrict it to your LAN with `allow`/`deny`.
+
+Thresholds go in `.env` (restart the app after changing them):
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `HEALTH_SYNC_STALE_MINUTES` | `1440` | Degraded when the last successful (HTTP 200) sync call is older than this. Any 200 counts, even one whose records were all skipped. Keep it above your quietest normal gap (nights, weekends) to avoid a nightly alert pair. |
+| `HEALTH_ERROR_RATE_THRESHOLD` | `0.2` | Degraded when more than this share of sync calls in the last hour failed… |
+| `HEALTH_ERROR_RATE_MIN_REQUESTS` | `20` | …and at least this many sync calls arrived in that hour. Rejected source records and unauthorized (401) calls are left out of both counts. |
+| `HEALTH_UNAUTHORIZED_THRESHOLD` | `100` | Unauthorized sync attempts in the last hour are always listed in `reasons`; the status degrades only above this many. |
+| `HEALTH_REJECTED_RATE_THRESHOLD` | `0.5` | Degraded when, in the last hour, at least `HEALTH_ERROR_RATE_MIN_REQUESTS` sync calls were rejected as unusable records and they exceed this share of sync calls. Catches a broken Celigo/NetSuite field mapping without waiting for the freshness limit. |
+
+### Alerts on status changes
+
+`scripts/health-alert.sh` curls the health endpoint and POSTs a short message when the status **changes** (ok → degraded, → down, and back to ok). It does not repeat while the status stays the same. A change to `degraded` or `down` is announced only after `ALERT_CONFIRM_RUNS` consecutive non-ok checks (default 2, so about 10 minutes with the 5-minute timer); a single bad check is not alerted. Recovery to `ok` is announced at once. The last status is kept in `/var/lib/price-checker-health/health-status`, and the count of unconfirmed non-ok checks in `health-status.pending` next to it.
+
+The probe retries up to 3 times, 5 seconds apart, on timeouts, connection refused (the app restarting) and 5xx answers. The body's status is trusted only on HTTP 200, or on 503 when the body says `down` (the app's own "database unreadable" answer). Any other answer, for example a 502 from a proxy or a 5xx with an `ok` body, counts as `down`, and so does no answer at all.
+
+```bash
+sudo cp deploy/price-checker-health-alert.service.example /etc/systemd/system/price-checker-health-alert.service
+sudo cp deploy/price-checker-health-alert.timer.example   /etc/systemd/system/price-checker-health-alert.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now price-checker-health-alert.timer
+journalctl -u price-checker-health-alert -n 20      # one line per run
+```
+
+Configure in `/opt/pricechecker/.env`:
+
+| Variable | Meaning |
+|----------|---------|
+| `ALERT_WEBHOOK_URL` | Incoming-webhook URL. When unset, transitions are only logged to the journal. |
+| `ALERT_WEBHOOK_FORMAT` | `json` (default) sends `{"text":"…"}`, which works with Slack-compatible webhooks: Slack, Mattermost, Rocket.Chat, Discord (append `/slack` to the Discord webhook URL), and Microsoft Teams incoming webhooks. `text` sends the message as a plain-text body, which is what ntfy-style endpoints expect (`ALERT_WEBHOOK_URL=https://ntfy.example/price-checker`). |
+| `ALERT_AUTH_TOKEN` | Optional. Sent as `Authorization: Bearer <token>`, e.g. an ntfy access token (`tk_…`) for a topic that requires login. With `text` format, ntfy alerts also get a title, priority (urgent when down) and tags. |
+| `ALERT_NAME` | Label at the start of each message (default `price-checker@<hostname>`). |
+| `ALERT_CONFIRM_RUNS` | Consecutive non-ok checks before a degraded/down alert (default `2`; `1` alerts on the first bad check). |
+| `HEALTH_URL` | Defaults to `http://127.0.0.1:3100/api/health`. |
+
+The webhook URL and the token are handed to curl as a config on stdin, so neither shows up in the process list (`ps`). Backslashes and double quotes in them are escaped. A value containing a newline or carriage return is refused: the script logs an error and exits 1 without sending.
+
+If the webhook POST fails, the script exits 1 (the unit shows failed) and keeps the old status, so the alert is retried 5 minutes later. If the app doesn't answer at all, that counts as `down`.
+
+Test it once: `sudo systemctl start price-checker-health-alert && journalctl -u price-checker-health-alert -n 5`. To force a test message, write a different status into the state file first (`echo degraded | sudo tee /var/lib/price-checker-health/health-status`); the recovery message is sent on the next run.
+
+### Nightly backups
+
+`scripts/backup-db.sh` makes an online copy with `sqlite3 <db> "VACUUM INTO '…'"` (safe while the app is running: it reads one consistent snapshot, writers carry on, and the copy never restarts because of them; the copy is also compacted), checks the copy with `PRAGMA quick_check`, gzips it to `price-checker-YYYYmmdd-HHMMSS.db.gz`, copies `public/kiosk-screensaver.png` next to it if present (a failed logo copy only logs a warning, and retention and rsync still run), and keeps the newest `BACKUP_KEEP` of each. With `BACKUP_REMOTE` set it also rsyncs the newest files off the VM. Any failure exits non-zero, so the timer unit shows **failed** (check with `systemctl list-timers` / `systemctl --failed`, or alert on it).
+
+```bash
+sudo apt install sqlite3 rsync
+sudo cp deploy/price-checker-backup.service.example /etc/systemd/system/price-checker-backup.service
+sudo cp deploy/price-checker-backup.timer.example   /etc/systemd/system/price-checker-backup.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now price-checker-backup.timer
+sudo systemctl start price-checker-backup            # run once now
+journalctl -u price-checker-backup -n 20
+ls -lh /var/lib/price-checker-backups/
+```
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `BACKUP_DIR` | `/var/lib/price-checker-backups` (from the unit; `<app>/backups` when run by hand) | Where backups go. |
+| `BACKUP_KEEP` | `14` | Backups to keep locally. |
+| `BACKUP_REMOTE` | unset | rsync destination such as `backup@nas:/srv/backups/price-checker`. Uses ssh in batch mode: create a key for the service user (`sudo -u pricechecker ssh-keygen -t ed25519`, file under `/opt/pricechecker/.ssh/`), authorize it on the target, and connect once by hand (`sudo -u pricechecker ssh backup@nas true`) to accept the host key. Old files on the remote are not pruned; rotate them there. |
+| `SQLITE_PATH` | `<app>/data/price-checker.db` | Same variable the app uses. |
+
+Disk: a copy needs about the size of the database (≈550 MB) of free space while it is compressed. A gzipped copy is usually much smaller, and 14 are kept. A backup of a database that size takes tens of seconds and runs at idle I/O priority. The example unit stops a backup that is still running after 30 minutes (`TimeoutStartSec=30min`, e.g. a stalled rsync), and the unit then shows failed.
+
+### Restore
+
+Run the whole procedure in one root shell, so the variables carry from step to step. The backup holds the admin password hashes, so every copy stays private (`umask 077`, a `mktemp -d` work directory, never a fixed `/tmp` path).
+
+```bash
+sudo -i
+umask 077
+BACKUP=/var/lib/price-checker-backups/price-checker-YYYYmmdd-HHMMSS.db.gz   # the one to restore
+DATA=/opt/pricechecker/data
+```
+
+1. Stop the app so nothing writes during the swap. Celigo retries failed calls; anything synced after the backup time must be re-sent (step 5).
+
+   ```bash
+   systemctl stop price-checker
+   systemctl is-active price-checker      # must print: inactive
+   ```
+
+2. Decompress into a private work directory and check the copy:
+
+   ```bash
+   WORK="$(mktemp -d -p /var/tmp)"        # mode 700, unique name; /var/tmp is on disk (/tmp may be RAM)
+   gunzip -c "$BACKUP" > "$WORK/restore.db"
+   sqlite3 "$WORK/restore.db" "PRAGMA integrity_check;"     # must print: ok
+   ```
+
+3. Move the live database **and its `-wal` / `-shm` files** into a new rollback directory. Never leave an old `-wal` next to a restored file: SQLite would replay it into the restored database and corrupt it. Files that don't exist are skipped; if moving one that does exist fails, stop here.
+
+   ```bash
+   ROLLBACK="$(mktemp -d "$DATA/pre-restore-$(date +%Y%m%d-%H%M%S)-XXXXXX")" &&
+   ( for f in price-checker.db price-checker.db-wal price-checker.db-shm; do
+       if [ -e "$DATA/$f" ] || [ -L "$DATA/$f" ]; then mv -- "$DATA/$f" "$ROLLBACK/" || exit 1; fi
+     done ) &&
+   echo "OK: live files moved to $ROLLBACK" ||
+   echo "ABORT: a move failed. Do not continue; see 'Undo an aborted step 3' below."
+   ls -la "$ROLLBACK"; ls -la "$DATA"     # $DATA must have no price-checker.db* left
+   ```
+
+4. Copy the restored file in, give it to the service user, and start the app:
+
+   ```bash
+   ( for n in price-checker.db price-checker.db-wal price-checker.db-shm; do   # subshell: STOP must not close your root shell
+       if { [ -e "$DATA/$n" ] || [ -L "$DATA/$n" ]; }; then echo "STOP: $DATA/$n is still there; finish step 3 first"; exit 1; fi
+     done ) &&
+   cp -- "$WORK/restore.db" "$DATA/price-checker.db" &&
+   chown pricechecker:pricechecker "$DATA/price-checker.db" &&
+   chmod 600 "$DATA/price-checker.db" &&
+   systemctl start price-checker &&
+   curl -sS --retry 5 --retry-connrefused --retry-delay 2 http://127.0.0.1:3100/api/health
+   ```
+
+   Optionally restore the kiosk logo from the same night (only after the step above printed a health status):
+
+   ```bash
+   install -o pricechecker -g pricechecker -m 644 /var/lib/price-checker-backups/kiosk-screensaver-YYYYmmdd-HHMMSS.png /opt/pricechecker/public/kiosk-screensaver.png
+   ```
+
+   The app switches the restored file back to WAL mode on open and runs any pending migrations.
+
+5. Catch up on changes since the backup: re-run the Celigo flow for the gap (or a full export), or import a full NetSuite CSV on `/admin/upload`. Then run the NetSuite compare on `/admin/data-quality/compare` to confirm nothing is missing. Once you're satisfied, remove the work copy and the rollback directory: `rm -rf -- "$WORK" "$ROLLBACK"`.
+
+#### Undo an aborted step 3
+
+If step 3 printed ABORT, some live files moved and at least one did not. The files still in `$DATA` are part of the live database (a `-wal` there can hold committed data). **Do not delete anything.** The block below moves back only what moved, never overwrites, and starts the app only if every original file is back; otherwise it stops and leaves the app stopped for you to resolve by hand.
+
+```bash
+DATA=/opt/pricechecker/data
+# Same shell as step 3: $ROLLBACK is already set and is kept. New shell: set it from
+#   ls -d /opt/pricechecker/data/pre-restore-*
+ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
+(
+  set -euo pipefail
+  : "${DATA:?}" "${ROLLBACK:?}"
+  [ -d "$ROLLBACK" ] || { echo "STOP: $ROLLBACK is not a directory; set ROLLBACK first"; exit 1; }
+  systemctl is-active --quiet price-checker && { echo "STOP: the app is running"; exit 1; }
+  shopt -s nullglob
+  # Only the three SQLite files; other price-checker.db.* files (old .bak copies) are left alone.
+  for name in price-checker.db price-checker.db-wal price-checker.db-shm; do
+    f="$ROLLBACK/$name"
+    { [ -e "$f" ] || [ -L "$f" ]; } || continue
+    if { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; }; then echo "STOP: $name exists in both places; resolve by hand"; exit 1; fi
+    mv -n -- "$f" "$DATA/"
+    { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; } && { [ ! -e "$f" ] && [ ! -L "$f" ]; } || { echo "STOP: moving $name failed"; exit 1; }
+  done
+  [ -e "$DATA/price-checker.db" ] || { echo "STOP: no price-checker.db in $DATA"; exit 1; }
+  for name in price-checker.db price-checker.db-wal price-checker.db-shm; do
+    if { [ -e "$ROLLBACK/$name" ] || [ -L "$ROLLBACK/$name" ]; }; then echo "STOP: $name still in $ROLLBACK"; exit 1; fi
+  done
+  ls -la "$DATA"
+  systemctl start price-checker
+  echo "OK: original files back in place; app started"
+)
+```
+
+#### Roll back after a completed restore
+
+Use this only after step 4 installed the restored file, to return to the database as it was before the restore. In a new shell, find the rollback directory with `ls -d /opt/pricechecker/data/pre-restore-*`. The block sets the restored files aside (never deletes them), moves every original back, and starts the app only if all of that succeeded. On any failure it stops with the app stopped, so SQLite never opens a database beside the wrong `-wal`.
+
+```bash
+DATA=/opt/pricechecker/data
+# Kept if already set in this shell; otherwise set it from: ls -d /opt/pricechecker/data/pre-restore-*
+ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
+(
+  set -euo pipefail
+  : "${DATA:?}" "${ROLLBACK:?}"
+  [ -d "$ROLLBACK" ] || { echo "STOP: $ROLLBACK is not a directory; set ROLLBACK first"; exit 1; }
+  # Check before stopping anything, so a wrong directory or a re-run leaves the app up.
+  [ -e "$ROLLBACK/price-checker.db" ] || { echo "STOP: no pre-restore database in $ROLLBACK"; exit 1; }
+  systemctl stop price-checker
+  systemctl is-active --quiet price-checker && { echo "STOP: the app did not stop"; exit 1; }
+  shopt -s nullglob
+  # 1. Set the restored file and its own -wal/-shm aside; $DATA must end up empty of them.
+  # Only the three SQLite files; other price-checker.db.* files (old .bak copies) are left alone.
+  files=(price-checker.db price-checker.db-wal price-checker.db-shm)
+  mkdir -p "$ROLLBACK/restored"
+  for name in "${files[@]}"; do
+    if { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; }; then mv -- "$DATA/$name" "$ROLLBACK/restored/"; fi
+  done
+  for name in "${files[@]}"; do
+    if { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; }; then echo "STOP: could not clear $DATA/$name"; exit 1; fi
+  done
+  # 2. Move every original back and check each one arrived.
+  for name in "${files[@]}"; do
+    f="$ROLLBACK/$name"
+    { [ -e "$f" ] || [ -L "$f" ]; } || continue
+    mv -n -- "$f" "$DATA/"
+    { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; } && { [ ! -e "$f" ] && [ ! -L "$f" ]; } || { echo "STOP: moving $name back failed"; exit 1; }
+  done
+  for name in "${files[@]}"; do
+    if { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; }; then chown -h pricechecker:pricechecker "$DATA/$name"; fi
+  done
+  ls -la "$DATA"
+  systemctl start price-checker
+  echo "OK: rolled back; app started"
+  curl -sS --retry 5 --retry-connrefused --retry-delay 2 http://127.0.0.1:3100/api/health
+)
+```

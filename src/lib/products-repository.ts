@@ -13,6 +13,7 @@ type ProductRow = {
   image_url: string;
   updated_at: string;
   updated_at_ts: number | null;
+  last_seen_at?: number | null;
 };
 
 function rowToProduct(row: ProductRow): ProductRecord {
@@ -31,8 +32,8 @@ function rowToProduct(row: ProductRow): ProductRecord {
 }
 
 const insertStmt = db.prepare(`
-  INSERT INTO products (id, barcode, sku, name, description, price, wholesale_price, currency, image_url, updated_at, updated_at_ts, created_at_ts)
-  VALUES (@id, @barcode, @sku, @name, @description, @price, @wholesalePrice, @currency, @imageUrl, @updatedAt, @updatedAtTs, @createdAtTs);
+  INSERT INTO products (id, barcode, sku, name, description, price, wholesale_price, currency, image_url, updated_at, updated_at_ts, created_at_ts, last_seen_at)
+  VALUES (@id, @barcode, @sku, @name, @description, @price, @wholesalePrice, @currency, @imageUrl, @updatedAt, @updatedAtTs, @createdAtTs, @lastSeenAt);
 `);
 
 const updateByIdStmt = db.prepare(`
@@ -51,7 +52,8 @@ const updateByIdStmt = db.prepare(`
         WHEN @updatedAtTs IS NULL AND updated_at_ts IS NOT NULL THEN updated_at
         ELSE @updatedAt
       END,
-      updated_at_ts = COALESCE(@updatedAtTs, updated_at_ts)
+      updated_at_ts = COALESCE(@updatedAtTs, updated_at_ts),
+      last_seen_at = @lastSeenAt
   WHERE id = @id;
 `);
 
@@ -71,11 +73,30 @@ const updateByBarcodeStmt = db.prepare(`
         WHEN @updatedAtTs IS NULL AND updated_at_ts IS NOT NULL THEN updated_at
         ELSE @updatedAt
       END,
-      updated_at_ts = COALESCE(@updatedAtTs, updated_at_ts)
+      updated_at_ts = COALESCE(@updatedAtTs, updated_at_ts),
+      last_seen_at = @lastSeenAt
   WHERE barcode = @barcode;
 `);
 
 const deleteByBarcodeStmt = db.prepare("DELETE FROM products WHERE barcode = ?");
+
+/** A stale record still proves its item is being sent; bump only last_seen_at. */
+const touchLastSeenStmt = db.prepare("UPDATE products SET last_seen_at = @lastSeenAt WHERE id = @id");
+
+const insertPriceHistoryStmt = db.prepare(`
+  INSERT INTO product_price_history
+    (product_id, barcode, old_price, new_price, old_wholesale, new_wholesale, source, changed_at)
+  VALUES (@productId, @barcode, @oldPrice, @newPrice, @oldWholesale, @newWholesale, @source, @changedAt)
+`);
+
+/** Where an upsert came from; recorded on price-history rows. */
+export type UpsertSource = "sync" | "csv";
+
+/** Prices are compared at 1/10,000 of a unit so float noise never logs a change. */
+function samePrice(a: number | null | undefined, b: number | null | undefined): boolean {
+  if (a == null || b == null) return a == null && b == null;
+  return Math.round(Number(a) * 10_000) === Math.round(Number(b) * 10_000);
+}
 
 const countStmt = db.prepare("SELECT COUNT(*) AS total FROM products");
 const findByBarcodeStmt = db.prepare(
@@ -175,12 +196,22 @@ export type UpsertResult = {
   merged: number;
   barcode_reassigned: number;
   skipped_stale: number;
+  /** Writes that changed the retail or wholesale price of an existing row (price history rows). */
+  price_changes: number;
   /** Per-record outcome, in input order. `displacedId` is the item id that lost the barcode. */
   outcomes: { id: string; barcode: string; outcome: UpsertOutcome; displacedId?: string }[];
 };
 
-/** Upsert products and report which were new vs updated. */
-export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult {
+/**
+ * Upsert products and report which were new vs updated.
+ * Every write sets last_seen_at. When an existing row's retail or wholesale price
+ * changes, a product_price_history row is written in the same transaction.
+ */
+export function upsertProductsDetailed(
+  products: ProductRecord[],
+  options: { source?: UpsertSource } = {},
+): UpsertResult {
+  const source: UpsertSource = options.source ?? "sync";
   const result: UpsertResult = {
     total: 0,
     created: 0,
@@ -188,6 +219,7 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
     merged: 0,
     barcode_reassigned: 0,
     skipped_stale: 0,
+    price_changes: 0,
     outcomes: [],
   };
   const record = (product: ProductRecord, outcome: UpsertOutcome, displacedId?: string) => {
@@ -200,6 +232,31 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
     });
   };
   const now = Date.now();
+  /**
+   * History row when `previous` (the row being overwritten) had different prices.
+   * `barcode` defaults to the incoming barcode; the merge path passes the item's old one.
+   */
+  const recordPriceChange = (
+    previous: ProductRow,
+    product: ProductRecord,
+    barcode: string = product.barcode,
+  ) => {
+    const newWholesale = product.wholesalePrice ?? null;
+    if (samePrice(previous.price, product.price) && samePrice(previous.wholesale_price, newWholesale)) {
+      return;
+    }
+    insertPriceHistoryStmt.run({
+      productId: product.id,
+      barcode,
+      oldPrice: previous.price,
+      newPrice: product.price,
+      oldWholesale: previous.wholesale_price,
+      newWholesale,
+      source,
+      changedAt: now,
+    });
+    result.price_changes += 1;
+  };
 
   const transaction = db.transaction((records: ProductRecord[]) => {
     for (const product of records) {
@@ -210,6 +267,7 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
         // instead of looking newest because of their import time.
         updatedAtTs: product.updatedAtFromSource === false ? null : usDateToEpoch(product.updatedAt),
         createdAtTs: now,
+        lastSeenAt: now,
       };
       const existingById = findByIdStmt.get(product.id) as ProductRow | undefined;
       const incomingUndated = product.updatedAtFromSource === false || row.updatedAtTs == null;
@@ -227,17 +285,25 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
           existingById.updated_at_ts ?? -Infinity,
         );
         if (incomingUndated || incomingTs < newestStoredTs) {
+          // Nothing else is written, but the item is still being sent.
+          touchLastSeenStmt.run({ id: existingById.id, lastSeenAt: now });
           record(product, "skipped_stale", existingByBarcode.id);
           continue;
         }
         deleteByBarcodeStmt.run(product.barcode);
         updateByIdStmt.run(row);
+        // The barcode's shelf price moves from the deleted holder's price to the incoming one.
+        recordPriceChange(existingByBarcode, product);
+        // The incoming item's own price change, logged against its previous barcode
+        // (always a different barcode from the holder's, so the two rows never repeat).
+        recordPriceChange(existingById, product, existingById.barcode);
         record(product, "merged", existingByBarcode.id);
         continue;
       }
 
       if (existingById) {
         updateByIdStmt.run(row);
+        recordPriceChange(existingById, product);
         record(product, "updated");
         continue;
       }
@@ -252,6 +318,8 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
           continue;
         }
         updateByBarcodeStmt.run(row);
+        // The shelf price for this barcode changes too, so history keeps it (keyed by the new id).
+        recordPriceChange(existingByBarcode, product);
         record(product, "barcode_reassigned", existingByBarcode.id);
         continue;
       }
@@ -260,14 +328,16 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
       record(product, "created");
     }
   });
-  transaction(products);
+  // IMMEDIATE takes the write lock up front: a deferred transaction that reads first
+  // and then writes can fail with SQLITE_BUSY when another process is writing.
+  transaction.immediate(products);
   // Records written; skipped_stale records changed nothing.
   result.total = products.length - result.skipped_stale;
   return result;
 }
 
-export function upsertProducts(products: ProductRecord[]) {
-  return upsertProductsDetailed(products).total;
+export function upsertProducts(products: ProductRecord[], options: { source?: UpsertSource } = {}) {
+  return upsertProductsDetailed(products, options).total;
 }
 
 const countCreatedSinceStmt = db.prepare(

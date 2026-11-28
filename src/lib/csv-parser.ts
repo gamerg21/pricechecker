@@ -3,6 +3,13 @@
  * Handles quoted fields, embedded newlines, and escaped double-quotes.
  */
 
+/** Upload limit shared by the CSV importer and the NetSuite compare report. */
+/**
+ * Largest CSV accepted for import/compare. Kept below the 10 MiB request-body cap of
+ * the auth proxy so a file at the limit plus multipart framing still arrives whole.
+ */
+export const MAX_CSV_UPLOAD_BYTES = 9 * 1024 * 1024; // 9 MB
+
 export function parseCsv(content: string): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];

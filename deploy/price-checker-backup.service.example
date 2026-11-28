@@ -1,0 +1,33 @@
+# Example: nightly SQLite backup.
+# Install as /etc/systemd/system/price-checker-backup.service together with
+# price-checker-backup.timer.example (as .timer). Adjust User and paths.
+# Requires the sqlite3 CLI: sudo apt install sqlite3 (and rsync for BACKUP_REMOTE).
+#
+# Optional settings in /opt/pricechecker/.env: BACKUP_DIR, BACKUP_KEEP (default 14),
+# BACKUP_REMOTE (rsync destination such as backup@nas:/srv/backups/price-checker).
+#
+# sudo systemctl daemon-reload
+# sudo systemctl enable --now price-checker-backup.timer
+# Run once now:  sudo systemctl start price-checker-backup && journalctl -u price-checker-backup
+
+[Unit]
+Description=Price Checker SQLite backup
+
+[Service]
+Type=oneshot
+User=pricechecker
+Group=pricechecker
+WorkingDirectory=/opt/pricechecker
+# Default destination; a BACKUP_DIR in .env overrides it (EnvironmentFile wins).
+Environment=BACKUP_DIR=/var/lib/price-checker-backups
+EnvironmentFile=-/opt/pricechecker/.env
+# Creates /var/lib/price-checker-backups owned by User=.
+StateDirectory=price-checker-backups
+StateDirectoryMode=0700
+ExecStart=/opt/pricechecker/scripts/backup-db.sh
+# A oneshot has no start timeout by default; stop a hung backup (e.g. a stalled rsync).
+TimeoutStartSec=30min
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
