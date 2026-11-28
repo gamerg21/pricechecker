@@ -31,8 +31,8 @@ function rowToProduct(row: ProductRow): ProductRecord {
 }
 
 const insertStmt = db.prepare(`
-  INSERT INTO products (id, barcode, sku, name, description, price, wholesale_price, currency, image_url, updated_at, updated_at_ts)
-  VALUES (@id, @barcode, @sku, @name, @description, @price, @wholesalePrice, @currency, @imageUrl, @updatedAt, @updatedAtTs);
+  INSERT INTO products (id, barcode, sku, name, description, price, wholesale_price, currency, image_url, updated_at, updated_at_ts, created_at_ts)
+  VALUES (@id, @barcode, @sku, @name, @description, @price, @wholesalePrice, @currency, @imageUrl, @updatedAt, @updatedAtTs, @createdAtTs);
 `);
 
 const updateByIdStmt = db.prepare(`
@@ -148,11 +148,36 @@ export function findProductByBarcode(barcode: string): ProductRecord | null {
   return row ? rowToProduct(row) : null;
 }
 
-export function upsertProducts(products: ProductRecord[]) {
+export type UpsertOutcome = "created" | "updated" | "merged";
+
+export type UpsertResult = {
+  /** Number of records written (same as the legacy upsertProducts return value). */
+  total: number;
+  created: number;
+  updated: number;
+  /** id and barcode matched two different existing rows; one was folded into the other. */
+  merged: number;
+  /** Per-record outcome, in input order. */
+  outcomes: { id: string; barcode: string; outcome: UpsertOutcome }[];
+};
+
+/** Upsert products and report which were new vs updated. */
+export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult {
+  const result: UpsertResult = { total: 0, created: 0, updated: 0, merged: 0, outcomes: [] };
+  const record = (product: ProductRecord, outcome: UpsertOutcome) => {
+    result[outcome] += 1;
+    result.outcomes.push({ id: product.id, barcode: product.barcode, outcome });
+  };
+  const now = Date.now();
+
   const transaction = db.transaction((records: ProductRecord[]) => {
     for (const product of records) {
       // Augment with the sortable epoch derived from the US-format updatedAt.
-      const row = { ...product, updatedAtTs: usDateToEpoch(product.updatedAt) };
+      const row = {
+        ...product,
+        updatedAtTs: usDateToEpoch(product.updatedAt),
+        createdAtTs: now,
+      };
       const existingById = findByIdStmt.get(product.id) as ProductRow | undefined;
       const existingByBarcode = findByBarcodeStmt.get(product.barcode) as ProductRow | undefined;
 
@@ -169,24 +194,46 @@ export function upsertProducts(products: ProductRecord[]) {
           deleteByIdStmt.run(product.id);
           updateByBarcodeStmt.run(row);
         }
+        record(product, "merged");
         continue;
       }
 
       if (existingById) {
         updateByIdStmt.run(row);
+        record(product, "updated");
         continue;
       }
 
       if (existingByBarcode) {
         updateByBarcodeStmt.run(row);
+        record(product, "updated");
         continue;
       }
 
       insertStmt.run(row);
+      record(product, "created");
     }
   });
   transaction(products);
-  return products.length;
+  result.total = products.length;
+  return result;
+}
+
+export function upsertProducts(products: ProductRecord[]) {
+  return upsertProductsDetailed(products).total;
+}
+
+const countCreatedSinceStmt = db.prepare(
+  "SELECT COUNT(*) AS total FROM products WHERE created_at_ts >= ?",
+);
+
+/** Products first inserted at or after `sinceMs` (rows predating created_at_ts are excluded). */
+export function countProductsCreatedSince(sinceMs: number): number {
+  return (countCreatedSinceStmt.get(sinceMs) as { total: number }).total;
+}
+
+export function countProductsCreatedInLastDays(days: number): number {
+  return countProductsCreatedSince(Date.now() - days * 24 * 60 * 60 * 1000);
 }
 
 export function getProductCount() {

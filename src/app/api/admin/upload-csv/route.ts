@@ -1,43 +1,42 @@
 import { NextResponse } from "next/server";
-import { appendApiActivity } from "@/lib/api-activity-repository";
+import { getAdminContext, logAdminAction, type AdminContext } from "@/lib/admin-audit";
 import { parseCsv, rowToRecord } from "@/lib/csv-parser";
 import { celigoRecordToProduct } from "@/lib/celigo-mapper";
 import { normalizeImportBatch } from "@/lib/product-import-normalizer";
-import { getProductCount, upsertProducts } from "@/lib/products-repository";
+import { getProductCount, upsertProductsDetailed } from "@/lib/products-repository";
 
 const ROUTE = "/api/admin/upload-csv";
 const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
 
 function logUpload(
+  ctx: AdminContext,
   status: number,
   level: "success" | "error" | "info",
   message: string,
   detail?: Record<string, unknown> | null,
+  extra?: { outcome?: string; reason?: string },
 ) {
-  try {
-    appendApiActivity({ route: ROUTE, method: "POST", status, level, message, detail });
-  } catch {
-    // best-effort
-  }
+  logAdminAction(ctx, { route: ROUTE, method: "POST", status, level, message, detail, ...extra });
 }
 
 export async function POST(request: Request) {
+  const ctx = await getAdminContext(request);
   let formData: FormData;
   try {
     formData = await request.formData();
   } catch {
-    logUpload(400, "error", "CSV upload failed: could not parse form data");
+    logUpload(ctx, 400, "error", "CSV upload failed: could not parse form data");
     return NextResponse.json({ error: "Invalid form data" }, { status: 400 });
   }
 
   const file = formData.get("file");
   if (!file || !(file instanceof File)) {
-    logUpload(400, "error", "CSV upload failed: no file provided");
+    logUpload(ctx, 400, "error", "CSV upload failed: no file provided");
     return NextResponse.json({ error: "No CSV file provided" }, { status: 400 });
   }
 
   if (file.size > MAX_FILE_SIZE) {
-    logUpload(400, "error", "CSV upload rejected: file too large", {
+    logUpload(ctx, 400, "error", "CSV upload rejected: file too large", {
       fileName: file.name,
       fileSize: file.size,
     });
@@ -51,7 +50,7 @@ export async function POST(request: Request) {
   try {
     raw = await file.text();
   } catch {
-    logUpload(400, "error", "CSV upload failed: could not read file contents");
+    logUpload(ctx, 400, "error", "CSV upload failed: could not read file contents");
     return NextResponse.json({ error: "Could not read file" }, { status: 400 });
   }
 
@@ -60,12 +59,12 @@ export async function POST(request: Request) {
     table = parseCsv(raw);
   } catch (err) {
     const message = err instanceof Error ? err.message : "CSV parse error";
-    logUpload(400, "error", `CSV upload failed: ${message}`, { fileName: file.name });
+    logUpload(ctx, 400, "error", `CSV upload failed: ${message}`, { fileName: file.name });
     return NextResponse.json({ error: message }, { status: 400 });
   }
 
   if (table.length < 2) {
-    logUpload(400, "error", "CSV upload rejected: no data rows", { fileName: file.name });
+    logUpload(ctx, 400, "error", "CSV upload rejected: no data rows", { fileName: file.name });
     return NextResponse.json(
       { error: "CSV must have a header row and at least one data row" },
       { status: 400 },
@@ -87,7 +86,7 @@ export async function POST(request: Request) {
   }
 
   if (products.length === 0) {
-    logUpload(400, "error", "CSV upload rejected: no valid rows after mapping", {
+    logUpload(ctx, 400, "error", "CSV upload rejected: no valid rows after mapping", {
       fileName: file.name,
       skippedRows: skipped,
     });
@@ -101,11 +100,16 @@ export async function POST(request: Request) {
   const dedupedWithinBatch = products.length - normalizedProducts.length;
 
   let count: number;
+  let createdCount = 0;
+  let updatedCount = 0;
   try {
-    count = upsertProducts(normalizedProducts);
+    const result = upsertProductsDetailed(normalizedProducts);
+    count = result.total;
+    createdCount = result.created;
+    updatedCount = result.updated + result.merged;
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";
-    logUpload(500, "error", "CSV upload failed: database error during upsert", {
+    logUpload(ctx, 500, "error", "CSV upload failed: database error during upsert", {
       fileName: file.name,
       message,
       batchSize: normalizedProducts.length,
@@ -114,9 +118,12 @@ export async function POST(request: Request) {
   }
 
   const totalProducts = getProductCount();
-  logUpload(200, "success", `Imported ${count} product(s) from CSV upload`, {
+  logUpload(ctx, 200, "success", `Imported ${count} product(s) from CSV upload (${createdCount} new, ${updatedCount} updated)`, {
     fileName: file.name,
+    fileSize: file.size,
     upsertedCount: count,
+    createdCount,
+    updatedCount,
     skippedRows: skipped,
     dedupedWithinBatch,
     totalProducts,
@@ -128,6 +135,8 @@ export async function POST(request: Request) {
     success: true,
     fileName: file.name,
     upsertedCount: count,
+    createdCount,
+    updatedCount,
     skippedRows: skipped,
     dedupedWithinBatch,
     totalProducts,

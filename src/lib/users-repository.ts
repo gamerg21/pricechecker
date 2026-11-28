@@ -41,3 +41,55 @@ export function deleteUser(username: string): boolean {
   const result = deleteStmt.run(username);
   return result.changes > 0;
 }
+
+const countStmt = db.prepare("SELECT COUNT(*) AS n FROM users");
+
+const updatePasswordStmt = db.prepare(
+  "UPDATE users SET password_hash = ? WHERE username = ?",
+);
+
+export function countUsers(): number {
+  return (countStmt.get() as { n: number }).n;
+}
+
+export function updateUserPassword(username: string, passwordHash: string): boolean {
+  return updatePasswordStmt.run(passwordHash, username).changes > 0;
+}
+
+export const USERNAME_PATTERN = /^[A-Za-z0-9._@-]{3,50}$/;
+export const MIN_PASSWORD_LENGTH = 8;
+export const MAX_PASSWORD_LENGTH = 200;
+
+export type UserSignInStats = {
+  lastLoginAt: string | null;
+  lastLoginIp: string | null;
+  failedLast30d: number;
+};
+
+/** Sign-in history per username, derived from the admin login audit rows. */
+export function getUserSignInStats(): Map<string, UserSignInStats> {
+  const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+  const rows = db
+    .prepare(
+      `SELECT actor,
+              MAX(CASE WHEN outcome = 'login' THEN created_at END) AS last_login_at,
+              SUM(CASE WHEN outcome = 'login_failed' AND created_at >= @since THEN 1 ELSE 0 END) AS failed
+         FROM api_activity
+        WHERE route = '/admin/login' AND actor IS NOT NULL
+        GROUP BY actor`,
+    )
+    .all({ since }) as { actor: string; last_login_at: string | null; failed: number }[];
+  const ipStmt = db.prepare(
+    `SELECT client_ip FROM api_activity
+      WHERE route = '/admin/login' AND outcome = 'login' AND actor = ? AND created_at = ?
+      LIMIT 1`,
+  );
+  const out = new Map<string, UserSignInStats>();
+  for (const r of rows) {
+    const ip = r.last_login_at
+      ? ((ipStmt.get(r.actor, r.last_login_at) as { client_ip: string | null } | undefined)?.client_ip ?? null)
+      : null;
+    out.set(r.actor, { lastLoginAt: r.last_login_at, lastLoginIp: ip, failedLast30d: r.failed ?? 0 });
+  }
+  return out;
+}

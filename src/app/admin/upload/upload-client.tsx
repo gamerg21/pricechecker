@@ -1,13 +1,13 @@
 "use client";
 
-import Link from "next/link";
 import { useCallback, useRef, useState } from "react";
-import { logoutAction } from "../actions";
 
 type UploadResult = {
   success: boolean;
   fileName: string;
   upsertedCount: number;
+  createdCount?: number;
+  updatedCount?: number;
   skippedRows: number;
   dedupedWithinBatch: number;
   totalProducts: number;
@@ -91,7 +91,7 @@ export function UploadClient() {
   const isUploading = state.status === "uploading";
 
   return (
-    <main className="min-h-screen bg-slate-100 p-6 text-slate-900">
+    <main className="p-4 text-slate-900 sm:p-6">
       <div className="mx-auto max-w-3xl space-y-4 rounded-xl bg-white p-6 shadow">
         <header className="flex flex-col gap-3 border-b border-slate-200 pb-4 sm:flex-row sm:items-start sm:justify-between">
           <div>
@@ -100,46 +100,6 @@ export function UploadClient() {
               Upload a NetSuite/Celigo CSV export to update the product database.
             </p>
           </div>
-          <nav className="flex flex-wrap gap-2 text-sm">
-            <Link
-              href="/admin"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Admin home
-            </Link>
-            <Link
-              href="/admin/products"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Products
-            </Link>
-            <Link
-              href="/admin/settings"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Settings
-            </Link>
-            <Link
-              href="/admin/activity"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              API activity
-            </Link>
-            <Link
-              href="/"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Price checker
-            </Link>
-            <form action={logoutAction}>
-              <button
-                type="submit"
-                className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                Sign out
-              </button>
-            </form>
-          </nav>
         </header>
 
         {/* Drop zone */}
@@ -219,6 +179,12 @@ export function UploadClient() {
                   <span className="text-xl font-bold text-emerald-900">
                     {state.result.upsertedCount.toLocaleString()}
                   </span>
+                  {state.result.createdCount != null ? (
+                    <span className="block text-xs text-emerald-700">
+                      {state.result.createdCount.toLocaleString()} new,{" "}
+                      {(state.result.updatedCount ?? 0).toLocaleString()} updated
+                    </span>
+                  ) : null}
                 </div>
                 <div>
                   <span className="block text-xs font-semibold uppercase tracking-wide text-emerald-600">

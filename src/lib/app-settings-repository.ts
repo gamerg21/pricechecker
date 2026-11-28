@@ -82,3 +82,67 @@ export function setKioskScreensaverImageUploadedAt(uploadedAt: number): void {
     String(uploadedAt),
   );
 }
+
+// --- Activity log retention -------------------------------------------------
+
+const ACTIVITY_RETENTION_SUCCESS_DAYS_KEY = "activityRetentionSuccessDays";
+const ACTIVITY_RETENTION_ERROR_DAYS_KEY = "activityRetentionErrorDays";
+export const DEFAULT_ACTIVITY_RETENTION_SUCCESS_DAYS = 30;
+export const DEFAULT_ACTIVITY_RETENTION_ERROR_DAYS = 180;
+export const MIN_ACTIVITY_RETENTION_DAYS = 1;
+export const MAX_ACTIVITY_RETENTION_DAYS = 3650;
+
+export type ActivityRetention = {
+  successDays: number;
+  errorDays: number;
+  /** Where each value came from, for display in the admin UI. */
+  source: { successDays: "setting" | "env" | "default"; errorDays: "setting" | "env" | "default" };
+};
+
+function parseRetentionDays(raw: string | null | undefined): number | null {
+  if (raw == null || raw.trim() === "") return null;
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n)) return null;
+  if (n < MIN_ACTIVITY_RETENTION_DAYS || n > MAX_ACTIVITY_RETENTION_DAYS) return null;
+  return n;
+}
+
+function resolveRetention(
+  key: string,
+  envName: string,
+  fallback: number,
+): { days: number; source: "setting" | "env" | "default" } {
+  const row = getSettingStmt.get(key) as SettingRow | undefined;
+  const fromSetting = parseRetentionDays(row?.value);
+  if (fromSetting != null) return { days: fromSetting, source: "setting" };
+  const fromEnv = parseRetentionDays(process.env[envName]);
+  if (fromEnv != null) return { days: fromEnv, source: "env" };
+  return { days: fallback, source: "default" };
+}
+
+/**
+ * Retention for api_activity rows. Precedence: admin setting > env var > default.
+ * Env: ACTIVITY_RETENTION_SUCCESS_DAYS, ACTIVITY_RETENTION_ERROR_DAYS.
+ */
+export function getActivityRetention(): ActivityRetention {
+  const success = resolveRetention(
+    ACTIVITY_RETENTION_SUCCESS_DAYS_KEY,
+    "ACTIVITY_RETENTION_SUCCESS_DAYS",
+    DEFAULT_ACTIVITY_RETENTION_SUCCESS_DAYS,
+  );
+  const error = resolveRetention(
+    ACTIVITY_RETENTION_ERROR_DAYS_KEY,
+    "ACTIVITY_RETENTION_ERROR_DAYS",
+    DEFAULT_ACTIVITY_RETENTION_ERROR_DAYS,
+  );
+  return {
+    successDays: success.days,
+    errorDays: error.days,
+    source: { successDays: success.source, errorDays: error.source },
+  };
+}
+
+export function setActivityRetention(successDays: number, errorDays: number): void {
+  upsertSettingStmt.run(ACTIVITY_RETENTION_SUCCESS_DAYS_KEY, String(successDays));
+  upsertSettingStmt.run(ACTIVITY_RETENTION_ERROR_DAYS_KEY, String(errorDays));
+}
