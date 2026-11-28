@@ -287,7 +287,7 @@ DATA=/opt/pricechecker/data
    ```bash
    ROLLBACK="$(mktemp -d "$DATA/pre-restore-$(date +%Y%m%d-%H%M%S)-XXXXXX")" &&
    ( for f in price-checker.db price-checker.db-wal price-checker.db-shm; do
-       if [ -e "$DATA/$f" ]; then mv -- "$DATA/$f" "$ROLLBACK/" || exit 1; fi
+       if [ -e "$DATA/$f" ] || [ -L "$DATA/$f" ]; then mv -- "$DATA/$f" "$ROLLBACK/" || exit 1; fi
      done ) &&
    echo "OK: live files moved to $ROLLBACK" ||
    echo "ABORT: a move failed. Do not continue; see 'Undo an aborted step 3' below."
@@ -298,14 +298,18 @@ DATA=/opt/pricechecker/data
 
    ```bash
    ( for n in price-checker.db price-checker.db-wal price-checker.db-shm; do   # subshell: STOP must not close your root shell
-       if [ -e "$DATA/$n" ]; then echo "STOP: $DATA/$n is still there; finish step 3 first"; exit 1; fi
+       if { [ -e "$DATA/$n" ] || [ -L "$DATA/$n" ]; }; then echo "STOP: $DATA/$n is still there; finish step 3 first"; exit 1; fi
      done ) &&
    cp -- "$WORK/restore.db" "$DATA/price-checker.db" &&
    chown pricechecker:pricechecker "$DATA/price-checker.db" &&
    chmod 600 "$DATA/price-checker.db" &&
-   systemctl start price-checker
+   systemctl start price-checker &&
    curl -s http://127.0.0.1:3100/api/health
-   # Optional: restore the kiosk logo from the same night
+   ```
+
+   Optionally restore the kiosk logo from the same night (only after the step above printed a health status):
+
+   ```bash
    install -o pricechecker -g pricechecker -m 644 /var/lib/price-checker-backups/kiosk-screensaver-YYYYmmdd-HHMMSS.png /opt/pricechecker/public/kiosk-screensaver.png
    ```
 
@@ -331,14 +335,14 @@ ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
   # Only the three SQLite files; other price-checker.db.* files (old .bak copies) are left alone.
   for name in price-checker.db price-checker.db-wal price-checker.db-shm; do
     f="$ROLLBACK/$name"
-    [ -e "$f" ] || continue
-    if [ -e "$DATA/$name" ]; then echo "STOP: $name exists in both places; resolve by hand"; exit 1; fi
+    { [ -e "$f" ] || [ -L "$f" ]; } || continue
+    if { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; }; then echo "STOP: $name exists in both places; resolve by hand"; exit 1; fi
     mv -n -- "$f" "$DATA/"
-    [ -e "$DATA/$name" ] && [ ! -e "$f" ] || { echo "STOP: moving $name failed"; exit 1; }
+    { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; } && { [ ! -e "$f" ] && [ ! -L "$f" ]; } || { echo "STOP: moving $name failed"; exit 1; }
   done
   [ -e "$DATA/price-checker.db" ] || { echo "STOP: no price-checker.db in $DATA"; exit 1; }
   for name in price-checker.db price-checker.db-wal price-checker.db-shm; do
-    if [ -e "$ROLLBACK/$name" ]; then echo "STOP: $name still in $ROLLBACK"; exit 1; fi
+    if { [ -e "$ROLLBACK/$name" ] || [ -L "$ROLLBACK/$name" ]; }; then echo "STOP: $name still in $ROLLBACK"; exit 1; fi
   done
   ls -la "$DATA"
   systemctl start price-checker
@@ -367,24 +371,24 @@ ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
   files=(price-checker.db price-checker.db-wal price-checker.db-shm)
   mkdir -p "$ROLLBACK/restored"
   for name in "${files[@]}"; do
-    if [ -e "$DATA/$name" ]; then mv -- "$DATA/$name" "$ROLLBACK/restored/"; fi
+    if { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; }; then mv -- "$DATA/$name" "$ROLLBACK/restored/"; fi
   done
   for name in "${files[@]}"; do
-    if [ -e "$DATA/$name" ]; then echo "STOP: could not clear $DATA/$name"; exit 1; fi
+    if { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; }; then echo "STOP: could not clear $DATA/$name"; exit 1; fi
   done
   # 2. Move every original back and check each one arrived.
   for name in "${files[@]}"; do
     f="$ROLLBACK/$name"
-    [ -e "$f" ] || continue
+    { [ -e "$f" ] || [ -L "$f" ]; } || continue
     mv -n -- "$f" "$DATA/"
-    [ -e "$DATA/$name" ] && [ ! -e "$f" ] || { echo "STOP: moving $name back failed"; exit 1; }
+    { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; } && { [ ! -e "$f" ] && [ ! -L "$f" ]; } || { echo "STOP: moving $name back failed"; exit 1; }
   done
   for name in "${files[@]}"; do
-    if [ -e "$DATA/$name" ]; then chown pricechecker:pricechecker "$DATA/$name"; fi
+    if { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; }; then chown pricechecker:pricechecker "$DATA/$name"; fi
   done
   ls -la "$DATA"
   systemctl start price-checker
   echo "OK: rolled back; app started"
+  curl -s http://127.0.0.1:3100/api/health
 )
-curl -s http://127.0.0.1:3100/api/health
 ```
