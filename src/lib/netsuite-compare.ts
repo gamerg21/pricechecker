@@ -158,11 +158,15 @@ export function buildCompareReport(table: string[][]): CompareReport {
   }
 
   // The row per id that the importer would keep: same precedence (normalizeImportBatch).
+  // Feed rows in original CSV order: the importer's tie-breaks are order-sensitive,
+  // so grouping by id first could pick a different winner than the actual import.
   const entryByProduct = new Map<ProductRecord, ExportEntry>();
-  for (const rows of rowsById.values()) {
-    for (const e of rows) if (e.product) entryByProduct.set(e.product, e);
-  }
-  const kept = normalizeImportBatch([...entryByProduct.keys()]);
+  const importableInOrder = [...rowsById.values()]
+    .flat()
+    .filter((e) => e.product)
+    .sort((a, b) => a.rowNum - b.rowNum);
+  for (const e of importableInOrder) entryByProduct.set(e.product!, e);
+  const kept = normalizeImportBatch(importableInOrder.map((e) => e.product!));
   const entries = new Map<string, ExportEntry>();
   const keptIdByUpc = new Map<string, string>();
   for (const p of kept) {

@@ -179,13 +179,16 @@ if [[ -n "$ALERT_AUTH_TOKEN" ]]; then
   curl_config+=$'\n'"header = $(curl_config_quote "Authorization: Bearer ${ALERT_AUTH_TOKEN}")"
 fi
 
-if printf '%s\n' "$curl_config" | curl -sS --fail --max-time 15 -K - -X POST \
+# Only a 2xx counts as delivered: a 3xx (redirect not followed) or any error keeps the
+# old state so the next run retries.
+post_code="$(printf '%s\n' "$curl_config" | curl -sS --max-time 15 -K - -X POST \
   -H "Content-Type: ${content_type}" ${headers[@]+"${headers[@]}"} \
-  --data-binary "$payload" >/dev/null; then
+  --data-binary "$payload" -o /dev/null -w '%{http_code}' || true)"
+if [[ "$post_code" =~ ^2[0-9][0-9]$ ]]; then
   log "alert sent: ${message}"
   echo "$status" >"$STATE_FILE"
   rm -f -- "$PENDING_FILE"
 else
-  log "ERROR: webhook POST failed; will retry on the next run"
+  log "ERROR: webhook POST failed (HTTP ${post_code:-none}); will retry on the next run"
   exit 1
 fi

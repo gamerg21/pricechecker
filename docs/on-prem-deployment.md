@@ -289,7 +289,7 @@ DATA=/opt/pricechecker/data
        if [ -e "$DATA/$f" ]; then mv -- "$DATA/$f" "$ROLLBACK/" || exit 1; fi
      done ) &&
    echo "OK: live files moved to $ROLLBACK" ||
-   echo "ABORT: a move failed. Do not continue; put back what moved (see Roll back)."
+   echo "ABORT: a move failed. Do not continue; see 'Undo an aborted step 3' below."
    ls -la "$ROLLBACK"; ls -la "$DATA"     # $DATA must have no price-checker.db* left
    ```
 
@@ -310,14 +310,31 @@ DATA=/opt/pricechecker/data
 
 5. Catch up on changes since the backup: re-run the Celigo flow for the gap (or a full export), or import a full NetSuite CSV on `/admin/upload`. Then run the NetSuite compare on `/admin/data-quality/compare` to confirm nothing is missing. Once you're satisfied, remove the work copy and the rollback directory: `rm -rf -- "$WORK" "$ROLLBACK"`.
 
-#### Roll back
+#### Undo an aborted step 3
 
-To return to the database as it was before the restore (also after an aborted step 3), put the rollback directory's files back. Check that `$ROLLBACK` really holds the old files before deleting anything. In a new shell, find it with `ls -d /opt/pricechecker/data/pre-restore-*`.
+If step 3 printed ABORT, some live files moved and at least one did not. The files still in `$DATA` are part of the live database (a `-wal` there can hold committed data). **Do not delete anything.** Move back only what moved, without overwriting:
+
+```bash
+ls -la "$ROLLBACK" "$DATA"
+for f in "$ROLLBACK"/price-checker.db*; do
+  [ -e "$f" ] || continue
+  [ -e "$DATA/$(basename "$f")" ] && { echo "STOP: $(basename "$f") exists in both places; resolve by hand"; continue; }
+  mv -n -- "$f" "$DATA/"
+done
+ls -la "$DATA"                             # all original price-checker.db* back in place
+systemctl start price-checker
+```
+
+#### Roll back after a completed restore
+
+Use this only after step 4 installed the restored file, to return to the database as it was before the restore. Check that `$ROLLBACK` holds the old `price-checker.db` (plus any `-wal`/`-shm`) before deleting anything. In a new shell, find it with `ls -d /opt/pricechecker/data/pre-restore-*`.
 
 ```bash
 systemctl stop price-checker
 ls -la "$ROLLBACK"                         # the pre-restore price-checker.db (+ -wal/-shm)
-rm -f -- "$DATA/price-checker.db" "$DATA/price-checker.db-wal" "$DATA/price-checker.db-shm"
+test -e "$ROLLBACK/price-checker.db" || { echo "STOP: no pre-restore database in $ROLLBACK"; exit 1; }
+# Only the restored file and its own -wal/-shm are in $DATA now; set them aside rather than delete.
+mkdir -p "$ROLLBACK/restored" && mv -- "$DATA"/price-checker.db* "$ROLLBACK/restored/"
 mv -- "$ROLLBACK"/price-checker.db* "$DATA/"
 chown pricechecker:pricechecker "$DATA"/price-checker.db*
 systemctl start price-checker
