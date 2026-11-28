@@ -232,6 +232,10 @@ export function countProductsCreatedSince(sinceMs: number): number {
   return (countCreatedSinceStmt.get(sinceMs) as { total: number }).total;
 }
 
+export function countProductsCreatedInLastDays(days: number): number {
+  return countProductsCreatedSince(Date.now() - days * 24 * 60 * 60 * 1000);
+}
+
 export function getProductCount() {
   return (countStmt.get() as { total: number }).total;
 }

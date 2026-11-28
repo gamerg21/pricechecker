@@ -281,18 +281,30 @@ export function listApiActivityPage(
   return { rows: rows.map(rowToRecord), total, page, pageSize };
 }
 
-/** Stream rows matching filters (newest first) for CSV export. */
-export function* iterateApiActivity(
+/**
+ * One keyset page of rows matching filters (newest first), for CSV export.
+ * Each call runs to completion, so no statement iterator is held open across
+ * awaits (an open better-sqlite3 iterator would block sync writes on this connection).
+ */
+export function listApiActivityChunk(
   filters: ActivityFilters,
+  after: { createdAt: string; id: string } | null,
   limit: number,
-): Generator<ApiActivityRecord> {
+): ApiActivityRecord[] {
   const { sql, params } = buildWhere(filters);
-  const stmt = db.prepare(
-    `SELECT ${ALL_COLUMNS} FROM api_activity ${sql} ORDER BY created_at DESC, id DESC LIMIT @limit`,
-  );
-  for (const row of stmt.iterate({ ...params, limit }) as Iterable<ActivityRow>) {
-    yield rowToRecord(row);
-  }
+  const keyset = after ? "(created_at < @afterAt OR (created_at = @afterAt AND id < @afterId))" : "";
+  const where = keyset ? (sql ? `${sql} AND ${keyset}` : `WHERE ${keyset}`) : sql;
+  const rows = db
+    .prepare(
+      `SELECT ${ALL_COLUMNS} FROM api_activity ${where}
+       ORDER BY created_at DESC, id DESC LIMIT @limit`,
+    )
+    .all({
+      ...params,
+      ...(after ? { afterAt: after.createdAt, afterId: after.id } : {}),
+      limit: Math.max(1, Math.min(limit, 5_000)),
+    }) as ActivityRow[];
+  return rows.map(rowToRecord);
 }
 
 export function listActivityRoutes(): string[] {
@@ -358,6 +370,7 @@ export function getRouteHealth(route: string, days = 14) {
     errorRate24h: ok24h + error24h > 0 ? error24h / (ok24h + error24h) : 0,
     lastSuccessAt,
     lastErrorAt,
+    msSinceLastSuccess: lastSuccessAt ? Date.now() - Date.parse(lastSuccessAt) : null,
     daily: dayKeys.map((d) => byDay.get(d)!),
   };
 }

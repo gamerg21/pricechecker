@@ -11,17 +11,20 @@ type HeaderSource = { get(name: string): string | null };
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,100}$/;
 
 /**
- * Client IP as seen behind nginx: first hop of x-forwarded-for, else x-real-ip.
- * Values are only trusted for display/audit, never for auth decisions.
+ * Client IP as seen behind nginx. X-Real-IP is preferred because nginx sets it to
+ * $remote_addr (not client-controllable); the first X-Forwarded-For hop is the
+ * fallback for direct LAN access, where Next.js fills XFF from the socket.
+ * Values are only used for display/audit, never for auth decisions.
  */
 export function clientIpFromHeaders(headers: HeaderSource): string | null {
+  const realIp = headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp.slice(0, 64);
   const forwarded = headers.get("x-forwarded-for");
   if (forwarded) {
     const first = forwarded.split(",")[0]?.trim();
     if (first) return first.slice(0, 64);
   }
-  const realIp = headers.get("x-real-ip")?.trim();
-  return realIp ? realIp.slice(0, 64) : null;
+  return null;
 }
 
 /** Reuse an upstream request id (nginx $request_id / x-request-id) when sane, else mint one. */

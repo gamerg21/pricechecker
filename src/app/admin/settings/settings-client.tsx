@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { logoutAction } from "../actions";
 
 type KioskSettingsResponse = {
@@ -10,7 +10,7 @@ type KioskSettingsResponse = {
   balloonsEnabled: boolean;
 };
 
-export function SettingsClient() {
+export function SettingsClient({ children }: { children?: ReactNode }) {
   const [screensaverEnabled, setScreensaverEnabled] = useState(true);
   const [balloonsEnabled, setBalloonsEnabled] = useState(true);
   const [idleResetSeconds, setIdleResetSeconds] = useState("120");
@@ -167,7 +167,13 @@ export function SettingsClient() {
               href="/admin/activity"
               className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
             >
-              API activity
+              Activity log
+            </Link>
+            <Link
+              href="/admin/sync-errors"
+              className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              Sync errors
             </Link>
             <form action={logoutAction}>
               <button
@@ -330,6 +336,7 @@ export function SettingsClient() {
             <p className="text-sm text-slate-500">Uploading...</p>
           ) : null}
         </section>
+        {children}
       </div>
     </main>
   );

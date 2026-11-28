@@ -8,6 +8,8 @@ type UploadResult = {
   success: boolean;
   fileName: string;
   upsertedCount: number;
+  createdCount?: number;
+  updatedCount?: number;
   skippedRows: number;
   dedupedWithinBatch: number;
   totalProducts: number;
@@ -123,7 +125,7 @@ export function UploadClient() {
               href="/admin/activity"
               className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
             >
-              API activity
+              Activity log
             </Link>
             <Link
               href="/"
@@ -219,6 +221,12 @@ export function UploadClient() {
                   <span className="text-xl font-bold text-emerald-900">
                     {state.result.upsertedCount.toLocaleString()}
                   </span>
+                  {state.result.createdCount != null ? (
+                    <span className="block text-xs text-emerald-700">
+                      {state.result.createdCount.toLocaleString()} new,{" "}
+                      {(state.result.updatedCount ?? 0).toLocaleString()} updated
+                    </span>
+                  ) : null}
                 </div>
                 <div>
                   <span className="block text-xs font-semibold uppercase tracking-wide text-emerald-600">
