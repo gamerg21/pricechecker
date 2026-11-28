@@ -202,6 +202,7 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
         createdAtTs: now,
       };
       const existingById = findByIdStmt.get(product.id) as ProductRow | undefined;
+      const incomingUndated = product.updatedAtFromSource === false || row.updatedAtTs == null;
       const existingByBarcode = findByBarcodeStmt.get(product.barcode) as ProductRow | undefined;
 
       if (existingById && existingByBarcode && existingById.id !== existingByBarcode.id) {
@@ -215,7 +216,7 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
           existingByBarcode.updated_at_ts ?? -Infinity,
           existingById.updated_at_ts ?? -Infinity,
         );
-        if (product.updatedAtFromSource === false || incomingTs < newestStoredTs) {
+        if (incomingUndated || incomingTs < newestStoredTs) {
           record(product, "skipped_stale", existingByBarcode.id);
           continue;
         }
@@ -236,7 +237,7 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
         // Only take it over with data at least as new, so two items sharing a UPC
         // don't overwrite each other with stale data on alternating syncs.
         const incomingTs = row.updatedAtTs ?? -Infinity;
-        if (product.updatedAtFromSource === false || incomingTs < (existingByBarcode.updated_at_ts ?? -Infinity)) {
+        if (incomingUndated || incomingTs < (existingByBarcode.updated_at_ts ?? -Infinity)) {
           record(product, "skipped_stale", existingByBarcode.id);
           continue;
         }
