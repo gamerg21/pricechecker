@@ -80,6 +80,9 @@ const updateByBarcodeStmt = db.prepare(`
 
 const deleteByBarcodeStmt = db.prepare("DELETE FROM products WHERE barcode = ?");
 
+/** A stale record still proves its item is being sent; bump only last_seen_at. */
+const touchLastSeenStmt = db.prepare("UPDATE products SET last_seen_at = @lastSeenAt WHERE id = @id");
+
 const insertPriceHistoryStmt = db.prepare(`
   INSERT INTO product_price_history
     (product_id, barcode, old_price, new_price, old_wholesale, new_wholesale, source, changed_at)
@@ -229,15 +232,22 @@ export function upsertProductsDetailed(
     });
   };
   const now = Date.now();
-  /** History row when `previous` (the row being overwritten) had different prices. */
-  const recordPriceChange = (previous: ProductRow, product: ProductRecord) => {
+  /**
+   * History row when `previous` (the row being overwritten) had different prices.
+   * `barcode` defaults to the incoming barcode; the merge path passes the item's old one.
+   */
+  const recordPriceChange = (
+    previous: ProductRow,
+    product: ProductRecord,
+    barcode: string = product.barcode,
+  ) => {
     const newWholesale = product.wholesalePrice ?? null;
     if (samePrice(previous.price, product.price) && samePrice(previous.wholesale_price, newWholesale)) {
       return;
     }
     insertPriceHistoryStmt.run({
       productId: product.id,
-      barcode: product.barcode,
+      barcode,
       oldPrice: previous.price,
       newPrice: product.price,
       oldWholesale: previous.wholesale_price,
@@ -275,12 +285,21 @@ export function upsertProductsDetailed(
           existingById.updated_at_ts ?? -Infinity,
         );
         if (incomingUndated || incomingTs < newestStoredTs) {
+          // Nothing else is written, but the item is still being sent.
+          touchLastSeenStmt.run({ id: existingById.id, lastSeenAt: now });
           record(product, "skipped_stale", existingByBarcode.id);
           continue;
         }
         deleteByBarcodeStmt.run(product.barcode);
         updateByIdStmt.run(row);
-        recordPriceChange(existingById, product);
+        // The barcode's shelf price moves from the deleted holder's price to the incoming one.
+        recordPriceChange(existingByBarcode, product);
+        // The incoming item's own price change, logged against its previous barcode,
+        // unless it is the same old -> new transition already recorded above.
+        const sameTransition =
+          samePrice(existingById.price, existingByBarcode.price) &&
+          samePrice(existingById.wholesale_price, existingByBarcode.wholesale_price);
+        if (!sameTransition) recordPriceChange(existingById, product, existingById.barcode);
         record(product, "merged", existingByBarcode.id);
         continue;
       }
@@ -312,7 +331,9 @@ export function upsertProductsDetailed(
       record(product, "created");
     }
   });
-  transaction(products);
+  // IMMEDIATE takes the write lock up front: a deferred transaction that reads first
+  // and then writes can fail with SQLITE_BUSY when another process is writing.
+  transaction.immediate(products);
   // Records written; skipped_stale records changed nothing.
   result.total = products.length - result.skipped_stale;
   return result;

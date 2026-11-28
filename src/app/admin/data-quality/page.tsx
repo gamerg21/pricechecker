@@ -410,10 +410,11 @@ export default async function DataQualityPage({
               <span className="text-sm font-medium text-slate-500">({notSeen.total.toLocaleString()})</span>
             </h2>
             <p className="text-sm text-slate-600">
-              Products no sync or CSV import has written since {formatUtc(msToIso(notSeen.cutoffMs))}. The
+              Products no sync or CSV import has sent since {formatUtc(msToIso(notSeen.cutoffMs))}. The
               sync is a delta (only changed items are sent), so an unchanged item also lands here; a
               NetSuite compare tells you which ones are really gone. Items present before 1.2 start
-              from their source last-modified time. Oldest first
+              from the upgrade time, so this list stays empty for the first {params.days} days after
+              upgrading. Oldest first
               {notSeen.total > PRODUCT_LIST_CAP ? `, first ${PRODUCT_LIST_CAP} shown` : ""}.
             </p>
           </div>

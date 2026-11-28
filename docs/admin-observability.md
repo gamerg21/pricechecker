@@ -48,8 +48,9 @@ The page shows the first 200 rows of each list; "Download CSV" has all of them. 
 
 ## Price history and last seen
 
-- `product_price_history` gets a row whenever a sync (`source = sync`) or CSV import (`source = csv`) changes the retail or wholesale price of an existing product. Rows are written in the same transaction as the product update. Creates, and updates that don't change a price, write nothing. When a shared UPC moves from one item to another, the change is recorded under the new item id, because the shelf price for that barcode changed. History is never pruned. Expect a few hundred bytes per change.
-- `products.last_seen_at` (epoch ms) is set on every write from sync or CSV. The sync is a delta (only changed items are sent), so "not seen in N days" lists unchanged items too. It is a prompt to run a compare, not proof that an item is gone.
+- `product_price_history` gets a row whenever a sync (`source = sync`) or CSV import (`source = csv`) changes the retail or wholesale price of an existing product. Rows are written in the same transaction as the product update. Creates, and updates that don't change a price, write nothing. When a shared UPC moves from one item to another, the change is recorded under the new item id, because the shelf price for that barcode changed. On a merge (the item's own row and the barcode's holder were different rows, and the holder is deleted), the barcode's change from the holder's price to the incoming price is recorded under the new barcode. If the incoming item's own price also changed, and the old price differs from the holder's, a second row records that change under the item's previous barcode. History is never pruned. Expect a few hundred bytes per change.
+- `products.last_seen_at` (epoch ms) is set on every write from sync or CSV. It is also bumped, and nothing else is written, when a record is skipped as stale but its item already has a row, because the item is still being sent. Products present before 1.2 get the upgrade time, so the "not seen in N days" list stays empty for the first N days after upgrading. The sync is a delta (only changed items are sent), so "not seen in N days" lists unchanged items too. It is a prompt to run a compare, not proof that an item is gone.
+- Each upsert batch runs in an `IMMEDIATE` transaction (write lock taken up front), so a sync and a CSV import or a backup overlapping don't fail with `SQLITE_BUSY` when a read turns into a write.
 
 ## Health endpoint
 
@@ -96,7 +97,7 @@ Existing products have `created_at_ts = NULL`, so "new products (7d)" counts onl
 
 On first start, `src/lib/db.ts` also:
 
-1. Adds `products.last_seen_at` (metadata-only) and backfills it once with `COALESCE(updated_at_ts, now)`. That is a single UPDATE of every product (about 40k rows, well under a second). Later starts skip it via an indexed check.
+1. Adds `products.last_seen_at` (metadata-only) and backfills it once with the upgrade time (now). NetSuite's last-modified date isn't used, because items it still sends are often months old there and would all show as "not seen". That is a single UPDATE of every product (about 40k rows, well under a second). Later starts skip it via an indexed check.
 2. Creates `idx_products_last_seen` and a partial `idx_products_nonpositive_price`. Both are small, built from the 40k-row products table.
 3. Creates `product_price_history` and its three indexes (empty).
 4. Creates the partial index `idx_api_activity_barcode_conflicts` (only rows with outcome `barcode_reassigned`, `merged` or `skipped_stale`). Building it scans `api_activity` once, which takes a few seconds on a large table; the index itself stays tiny.

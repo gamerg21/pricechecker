@@ -145,10 +145,11 @@ db.exec(`
   ON products(created_at_ts) WHERE created_at_ts IS NOT NULL;
 `);
 
-// Migration (1.2): last time a sync or CSV import wrote this product (epoch ms).
-// Backfilled once to updated_at_ts (the source's last-modified time, a lower bound
-// on when it was last received) or now. The UPDATE touches only NULL rows, so it
-// is a no-op after the first start.
+// Migration (1.2): last time a sync or CSV import sent this product (epoch ms).
+// Existing rows are backfilled once with the migration time (now). updated_at_ts is
+// not used: NetSuite's last-modified date is often months old for items it still
+// sends, so they would all look "not seen" right after deploy. The UPDATE touches
+// only NULL rows, so it is a no-op after the first start.
 addColumnIfMissing("products", "last_seen_at", "INTEGER");
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_products_last_seen
@@ -157,7 +158,7 @@ db.exec(`
 // Read-only check first (uses the index) so normal starts never take the write lock.
 if (db.prepare(`SELECT 1 FROM products WHERE last_seen_at IS NULL LIMIT 1`).get()) {
   db.prepare(
-    `UPDATE products SET last_seen_at = COALESCE(updated_at_ts, @now) WHERE last_seen_at IS NULL`,
+    `UPDATE products SET last_seen_at = @now WHERE last_seen_at IS NULL`,
   ).run({ now: Date.now() });
 }
 // Small partial index for the data-quality "price <= 0" list.
