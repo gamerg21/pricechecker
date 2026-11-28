@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import db from "@/lib/db";
 
 type UserRow = {
@@ -92,4 +93,35 @@ export function getUserSignInStats(): Map<string, UserSignInStats> {
     out.set(r.actor, { lastLoginAt: r.last_login_at, lastLoginIp: ip, failedLast30d: r.failed ?? 0 });
   }
   return out;
+}
+
+/**
+ * Short, non-reversible fingerprint of a user's password hash. Stored in the session
+ * token so a password change (or account removal) invalidates existing sessions.
+ */
+export function passwordFingerprint(passwordHash: string): string {
+  return createHash("sha256").update(passwordHash).digest("base64url").slice(0, 16);
+}
+
+export const LOGIN_THROTTLE_WINDOW_MS = 15 * 60 * 1000;
+export const LOGIN_THROTTLE_MAX_PER_USER = 5;
+export const LOGIN_THROTTLE_MAX_PER_IP = 20;
+
+/** Failed admin logins in the throttle window, per attempted username and per client IP. */
+export function countRecentLoginFailures(
+  username: string,
+  clientIp: string | null,
+): { byUser: number; byIp: number } {
+  const since = new Date(Date.now() - LOGIN_THROTTLE_WINDOW_MS).toISOString();
+  const row = db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN actor = @username THEN 1 ELSE 0 END) AS by_user,
+         SUM(CASE WHEN @ip IS NOT NULL AND client_ip = @ip THEN 1 ELSE 0 END) AS by_ip
+       FROM api_activity
+       WHERE route = '/admin/login' AND level = 'error' AND created_at >= @since
+         AND outcome IN ('login_failed', 'login_throttled')`,
+    )
+    .get({ username, ip: clientIp, since }) as { by_user: number | null; by_ip: number | null };
+  return { byUser: row.by_user ?? 0, byIp: row.by_ip ?? 0 };
 }

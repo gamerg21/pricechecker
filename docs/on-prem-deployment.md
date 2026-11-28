@@ -16,7 +16,7 @@ This guide matches the production layout: **Celigo (cloud)** POSTs to your app�
 | Method | `POST` |
 | URL | `https://<your-public-hostname>/api/sync/products` |
 | Headers | `Content-Type: application/json` |
-| Headers (if `SYNC_API_KEY` is set on the server) | `x-sync-key: <same value as SYNC_API_KEY>` |
+| Headers | `x-sync-key: <same value as SYNC_API_KEY>` |
 | Body | Export JSON. Prefer Celigo’s native `{ "page_of_records": [ ... ] }` or `{ "products": [ ... ] }`—see [README](../README.md) for field mapping. |
 
 ### Delta exports
@@ -34,7 +34,7 @@ Copy [`.env.example`](../.env.example) to `.env` on the server:
 
 | Variable | Purpose |
 |----------|--------|
-| `SYNC_API_KEY` | Strong secret; when set, sync requests **must** send `x-sync-key` matching this value. |
+| `SYNC_API_KEY` | **Required in production.** Strong secret; sync requests must send `x-sync-key` matching it. If unset, a production server rejects every sync with `503`. |
 | `SQLITE_PATH` | Optional override for DB file (default `./data/price-checker.db` under the app directory). |
 
 ## 3. Proxmox VM (baseline)
@@ -148,9 +148,9 @@ UFW ships on Ubuntu; on Debian install if needed: `sudo apt install ufw`.
 - Run the app as a **non-root** user under **systemd** (see [deploy/price-checker.service.example](../deploy/price-checker.service.example)).
 - **Backup** the SQLite file (`data/*.db`) on a schedule.
 
-### Admin UI (`/admin/products`)
+### Admin UI (`/admin`)
 
-The admin page has **no application login**. Restrict access via **nginx** `allow` / VPN / management VLAN only.
+The admin panel requires a username and password (manage accounts at `/admin/users` or with `npm run users`). Sessions expire after 12 hours of inactivity, failed sign-ins are throttled, and removing a user or changing their password ends their sessions. Still restrict access to the LAN/VPN (nginx `allow`, management VLAN), and prefer serving it over HTTPS so credentials don't cross the network in plain text.
 
 ## 6. nginx and systemd
 
@@ -163,7 +163,7 @@ After `npm run build`, run `npm run start` (or the systemd unit) so Node listens
 
 1. **LAN:** `curl -I http://<VM-IP>:3100` — expect HTTP 200 from Next.js.
 2. **Kiosk VLAN:** Open `http://<VM-IP>:3100/` in a browser.
-3. **WAN (HTTPS):** POST to `https://<public-host>/api/sync/products` with JSON body—expect `401` if `SYNC_API_KEY` is set and header is missing; with key, expect `200` and `upsertedCount`.
+3. **WAN (HTTPS):** POST to `https://<public-host>/api/sync/products` with JSON body—expect `401` when the header is missing or wrong (`503` if `SYNC_API_KEY` is not configured); with key, expect `200` and `upsertedCount`.
 4. **Celigo:** Run the flow, then open `/admin/products` or scan a barcode on `/`.
 
 ## 8. Quick sync test (curl)

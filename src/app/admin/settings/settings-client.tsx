@@ -250,7 +250,7 @@ export function SettingsClient({ children }: { children?: ReactNode }) {
             <h2 className="text-lg font-bold">Screensaver Logo</h2>
             <p className="text-sm text-slate-600">
               Upload a custom image shown on the kiosk screensaver. PNG, JPG,
-              WEBP, or SVG up to 5 MB.
+              or WEBP up to 5 MB.
             </p>
           </div>
 
@@ -268,7 +268,7 @@ export function SettingsClient({ children }: { children?: ReactNode }) {
             <input
               ref={logoInputRef}
               type="file"
-              accept="image/png,image/jpeg,image/webp,image/svg+xml"
+              accept="image/png,image/jpeg,image/webp"
               disabled={logoUploading}
               onChange={(event) => {
                 const file = event.target.files?.[0];

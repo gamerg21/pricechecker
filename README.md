@@ -30,7 +30,7 @@ For **static IP / port forwarding**, **UDM Pro** rules, **internal DNS for kiosk
 
    | Variable       | Purpose |
    |----------------|--------|
-   | `SYNC_API_KEY` | If set, `POST /api/sync/products` requires header `x-sync-key: <value>` |
+   | `SYNC_API_KEY` | Required in production: `POST /api/sync/products` requires header `x-sync-key: <value>` (returns `503` when unset). Optional in local dev. |
    | `SQLITE_PATH`  | Override default DB path (default: `./data/price-checker.db`) |
 
 3. **Run**
@@ -91,7 +91,7 @@ The app maps Celigo/NetSuite field names to the product schema. Supported field 
 2. **Create or edit a flow** that uses this export and sends the result to the Price Checker app:
    - In Celigo, choose **REST API (HTTP)** or **HTTP** (not a SQL connector).
    - Add a step that **POSTs** the export output to **`https://<public-hostname>/api/sync/products`** when using **nginx + TLS** on port 443, or `http://<LAN-IP>:3100/api/sync/products` for lab-only (no TLS).
-   - If you use `SYNC_API_KEY`, add header `x-sync-key: <your-key>` to the request.
+   - Add header `x-sync-key: <your-key>` (must match `SYNC_API_KEY`).
    - The request body should be the export’s JSON output (e.g. `{ "page_of_records": [ ... ] }`). The app will map it automatically.
 3. **Schedule the flow** (e.g. daily) so price changes sync on a schedule.
 4. **Test** with a manual flow run, then check the Price Checker admin page or scan a barcode to confirm data arrived.

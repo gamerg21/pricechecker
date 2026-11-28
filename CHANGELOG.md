@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.1.1 - 2026-11-28
+
+Security and data-integrity fixes from a multi-reviewer audit of the admin side.
+
+### Security
+- Every admin API route (CSV import, logo upload, kiosk settings, product list) and admin page now re-checks the signed-in account. In 1.1.0, CSV import, logo upload, kiosk settings and the product list only checked the session token, so a removed admin could keep using them.
+- Removing an admin or changing their password now ends that account's existing sessions everywhere.
+- Admin sessions expire after 12 hours of inactivity (was the 30-day default).
+- Failed sign-ins are throttled (5 per username or 20 per IP in 15 minutes) on both the login page and the direct credentials endpoint, and every attempt is audited.
+- Unknown usernames take as long to reject as wrong passwords, so valid usernames can't be discovered by timing.
+- `/api/sync/products` fails closed: a production server without `SYNC_API_KEY` rejects syncs with `503` instead of accepting unauthenticated writes. Keys are compared in constant time.
+- Screensaver logo uploads accept only PNG, JPEG, or WEBP, checked by file signature; SVG is no longer accepted.
+- Admin audit rows (sign-ins, user and settings changes, imports) are kept at least 365 days regardless of the activity retention setting.
+
+### Fixed
+- A record with a missing or unparseable retail price is rejected with reason `missing: price` instead of being stored as $0.00. An explicit 0 from the source is still accepted.
+- When an incoming record's barcode belongs to a different item id, the sync logs a distinct `barcode_reassigned` outcome with the displaced item id instead of a plain "updated".
+- When an incoming record's id and barcode match two different stored items, an older incoming record no longer overwrites the newer stored data (`skipped_stale`); a newer one is logged as `merged` with the displaced id.
+
+### Notes
+- After upgrading, existing admin sessions end and admins sign in again once.
+- Previous release: `v1.1.0`
+
 ## 1.1.0 - 2026-11-28
 
 ### Added
@@ -15,7 +38,6 @@
 - Optional `NETSUITE_ACCOUNT_ID` setting turns NetSuite item ids in the admin views into links.
 
 ### Changed
-- Admin sessions are re-checked against the users table, so a removed admin is signed out on their next request instead of when their session token expires.
 - `/api/sync/products` returns 400 instead of 500 for a JSON `null`/non-object body.
 - nginx example forwards `X-Request-ID` for log correlation.
 

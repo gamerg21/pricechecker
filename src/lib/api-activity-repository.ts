@@ -506,10 +506,17 @@ const PRUNE_TIME_BUDGET_MS = 200;
 let nextPruneAt = Date.now() + 60 * 1000;
 let pruneScheduled = false;
 
+/**
+ * Rows with an admin actor (logins, user changes, settings, imports) are an audit
+ * trail: they are kept at least this long regardless of the retention settings.
+ */
+export const ADMIN_AUDIT_MIN_RETENTION_DAYS = 365;
+
 const deleteNonErrorBatchStmt = db.prepare(`
   DELETE FROM api_activity WHERE rowid IN (
     SELECT rowid FROM api_activity
     WHERE created_at < @cutoff AND level <> 'error'
+      AND (actor IS NULL OR created_at < @auditCutoff)
     ORDER BY created_at
     LIMIT @limit
   )
@@ -518,6 +525,7 @@ const deleteErrorBatchStmt = db.prepare(`
   DELETE FROM api_activity WHERE rowid IN (
     SELECT rowid FROM api_activity
     WHERE level = 'error' AND created_at < @cutoff
+      AND (actor IS NULL OR created_at < @auditCutoff)
     LIMIT @limit
   )
 `);
@@ -543,6 +551,9 @@ export function pruneApiActivity(timeBudgetMs = PRUNE_TIME_BUDGET_MS): PruneResu
   const dayMs = 24 * 60 * 60 * 1000;
   const successCutoff = new Date(started - retention.successDays * dayMs).toISOString();
   const errorCutoff = new Date(started - retention.errorDays * dayMs).toISOString();
+  const auditCutoff = new Date(
+    started - Math.max(ADMIN_AUDIT_MIN_RETENTION_DAYS, retention.successDays, retention.errorDays) * dayMs,
+  ).toISOString();
 
   let deletedNonError = 0;
   let deletedError = 0;
@@ -551,12 +562,12 @@ export function pruneApiActivity(timeBudgetMs = PRUNE_TIME_BUDGET_MS): PruneResu
 
   while (Date.now() - started < timeBudgetMs && !(nonErrorDone && errorDone)) {
     if (!nonErrorDone) {
-      const n = deleteNonErrorBatchStmt.run({ cutoff: successCutoff, limit: PRUNE_BATCH_SIZE }).changes;
+      const n = deleteNonErrorBatchStmt.run({ cutoff: successCutoff, auditCutoff, limit: PRUNE_BATCH_SIZE }).changes;
       deletedNonError += n;
       if (n < PRUNE_BATCH_SIZE) nonErrorDone = true;
     }
     if (!errorDone) {
-      const n = deleteErrorBatchStmt.run({ cutoff: errorCutoff, limit: PRUNE_BATCH_SIZE }).changes;
+      const n = deleteErrorBatchStmt.run({ cutoff: errorCutoff, auditCutoff, limit: PRUNE_BATCH_SIZE }).changes;
       deletedError += n;
       if (n < PRUNE_BATCH_SIZE) errorDone = true;
     }

@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import {
   appendApiActivity,
@@ -83,13 +84,33 @@ function normalizePayload(body: SyncPayload): {
   return { products: [], skipped: [] };
 }
 
+/** Constant-time comparison (hashing first makes the lengths equal). */
+function keysMatch(provided: string, expected: string): boolean {
+  const a = createHash("sha256").update(provided).digest();
+  const b = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(a, b);
+}
+
 export async function POST(request: Request) {
   const meta = getRequestMeta(request);
 
-  const syncKey = process.env.SYNC_API_KEY;
-  if (syncKey) {
+  const syncKey = process.env.SYNC_API_KEY?.trim();
+  if (!syncKey) {
+    // Fail closed: this is the one internet-facing route. Only a non-production
+    // build (local dev) may run without a key.
+    if (process.env.NODE_ENV === "production") {
+      logSync(meta, {
+        status: 503,
+        level: "error",
+        outcome: "not_configured",
+        message: "Sync rejected: SYNC_API_KEY is not configured on the server",
+        reason: "SYNC_API_KEY not set",
+      });
+      return NextResponse.json({ error: "Sync is not configured" }, { status: 503 });
+    }
+  } else {
     const providedKey = request.headers.get("x-sync-key");
-    if (providedKey !== syncKey) {
+    if (!providedKey || !keysMatch(providedKey, syncKey)) {
       // Never log the provided key; only whether one was sent.
       logSync(meta, {
         status: 401,
@@ -245,10 +266,21 @@ export async function POST(request: Request) {
 
   const count = result.total;
   const totalProducts = getProductCount();
-  const singleOutcome = single ? result.outcomes[0]?.outcome : null;
+  const singleResult = single ? result.outcomes[0] : null;
+  const singleOutcome = singleResult?.outcome ?? null;
+  const conflicts = result.outcomes.filter((o) => o.displacedId);
+  const singleMessages: Record<string, string> = {
+    created: "Created product",
+    updated: "Updated product",
+    merged: "Merged product",
+    barcode_reassigned: "Barcode moved to product",
+    skipped_stale: "Skipped stale update for product",
+  };
   const message = single
-    ? `${singleOutcome === "created" ? "Created" : "Updated"} product ${single.id}`
-    : `Upserted ${count} product(s): ${result.created} new, ${result.updated + result.merged} updated`;
+    ? `${singleMessages[singleOutcome ?? "updated"]} ${single.id}` +
+      (singleResult?.displacedId ? ` (barcode ${single.barcode} was on item ${singleResult.displacedId})` : "")
+    : `Upserted ${count} product(s): ${result.created} new, ${result.updated + result.merged + result.barcode_reassigned} updated` +
+      (conflicts.length ? `, ${conflicts.length} barcode conflict(s)` : "");
   logSync(meta, {
     status: 200,
     level: "success",
@@ -260,6 +292,16 @@ export async function POST(request: Request) {
       createdCount: result.created,
       updatedCount: result.updated,
       mergedCount: result.merged,
+      barcodeReassignedCount: result.barcode_reassigned,
+      skippedStaleCount: result.skipped_stale,
+      ...(singleResult?.displacedId ? { displacedId: singleResult.displacedId } : {}),
+      ...(!single && conflicts.length
+        ? {
+            barcodeConflicts: conflicts
+              .slice(0, DETAIL_LIST_CAP)
+              .map((o) => ({ id: o.id, barcode: o.barcode, displacedId: o.displacedId, outcome: o.outcome })),
+          }
+        : {}),
       totalProducts,
       batchSize: normalizedProducts.length,
       originalBatchSize: products.length,
@@ -284,7 +326,7 @@ export async function POST(request: Request) {
       dedupedWithinBatch,
       // Additive fields (older clients ignore them).
       createdCount: result.created,
-      updatedCount: result.updated + result.merged,
+      updatedCount: result.updated + result.merged + result.barcode_reassigned,
     },
     { status: 200 },
   );

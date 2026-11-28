@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
-import { getAdminContext, logAdminAction, type AdminContext } from "@/lib/admin-audit";
+import {
+  adminApiGuard,
+  getAdminContext,
+  logAdminAction,
+  type AdminContext,
+} from "@/lib/admin-audit";
 import {
   getKioskIdleResetMs,
   isKioskBalloonsEnabled,
@@ -23,6 +28,8 @@ function logUpdate(
 }
 
 export async function GET() {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
   return NextResponse.json({
     screensaverEnabled: isKioskScreensaverEnabled(),
     idleResetMs: getKioskIdleResetMs(),
@@ -31,6 +38,8 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
   const ctx = await getAdminContext(request);
   let body: unknown;
 

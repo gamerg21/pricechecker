@@ -18,17 +18,24 @@ function getString(record: CeligoRecord, ...keys: string[]): string {
   return "";
 }
 
-function getNumber(record: CeligoRecord, ...keys: string[]): number {
+/** First parseable number among `keys`, or null when none is present/parseable. */
+function getOptionalNumber(record: CeligoRecord, ...keys: string[]): number | null {
   for (const key of keys) {
     const v = record[key];
-    if (typeof v === "number" && !Number.isNaN(v)) return v;
+    if (typeof v === "number" && Number.isFinite(v)) return v;
     if (typeof v === "string") {
       const n = parseFloat(v.replace(/[^0-9.-]/g, ""));
-      if (!Number.isNaN(n)) return n;
+      if (Number.isFinite(n)) return n;
     }
   }
-  return 0;
+  return null;
 }
+
+function getNumber(record: CeligoRecord, ...keys: string[]): number {
+  return getOptionalNumber(record, ...keys) ?? 0;
+}
+
+const PRICE_KEYS = ["Price (Variant)", "price", "basePrice", "unitPrice"] as const;
 
 /** NetSuite/Celigo often sends Sales Description as HTML (e.g. `<p>...</p>`). */
 function plainTextFromRichText(raw: string): string {
@@ -46,6 +53,7 @@ export function describeCeligoRecordProblem(record: CeligoRecord): {
   if (
     !getString(record, "Display Name", "displayName", "name", "Item Name (Variant)", "Item Name", "itemName", "itemid", "sku")
   ) missingFields.push("name");
+  if (getOptionalNumber(record, ...PRICE_KEYS) == null) missingFields.push("price");
   return { missingFields, receivedKeys: Object.keys(record).slice(0, 50) };
 }
 
@@ -146,13 +154,9 @@ export function celigoRecordToProduct(record: CeligoRecord): ProductRecord | nul
       "description",
     ),
   );
-  const price = getNumber(
-    record,
-    "Price (Variant)",
-    "price",
-    "basePrice",
-    "unitPrice"
-  );
+  // A missing or unparseable retail price is rejected rather than shown as $0.00.
+  // An explicit 0 from NetSuite is kept (service items, unpriced items).
+  const price = getOptionalNumber(record, ...PRICE_KEYS);
   const rawWholesale = getNumber(
     record,
     "Wholesale Price",
@@ -177,7 +181,7 @@ export function celigoRecordToProduct(record: CeligoRecord): ProductRecord | nul
       "updated_at"
     ) || defaultUpdatedAt();
 
-  if (!id || !barcode || !name) {
+  if (!id || !barcode || !name || price == null) {
     return null;
   }
 

@@ -65,7 +65,6 @@ const updateByBarcodeStmt = db.prepare(`
   WHERE barcode = @barcode;
 `);
 
-const deleteByIdStmt = db.prepare("DELETE FROM products WHERE id = ?");
 const deleteByBarcodeStmt = db.prepare("DELETE FROM products WHERE barcode = ?");
 
 const countStmt = db.prepare("SELECT COUNT(*) AS total FROM products");
@@ -148,7 +147,14 @@ export function findProductByBarcode(barcode: string): ProductRecord | null {
   return row ? rowToProduct(row) : null;
 }
 
-export type UpsertOutcome = "created" | "updated" | "merged";
+export type UpsertOutcome =
+  | "created"
+  | "updated"
+  | "merged"
+  /** The barcode belonged to a different item id; that row now holds the incoming item. */
+  | "barcode_reassigned"
+  /** Incoming record was older than the stored one it conflicted with; nothing written. */
+  | "skipped_stale";
 
 export type UpsertResult = {
   /** Number of records written (same as the legacy upsertProducts return value). */
@@ -157,16 +163,31 @@ export type UpsertResult = {
   updated: number;
   /** id and barcode matched two different existing rows; one was folded into the other. */
   merged: number;
-  /** Per-record outcome, in input order. */
-  outcomes: { id: string; barcode: string; outcome: UpsertOutcome }[];
+  barcode_reassigned: number;
+  skipped_stale: number;
+  /** Per-record outcome, in input order. `displacedId` is the item id that lost the barcode. */
+  outcomes: { id: string; barcode: string; outcome: UpsertOutcome; displacedId?: string }[];
 };
 
 /** Upsert products and report which were new vs updated. */
 export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult {
-  const result: UpsertResult = { total: 0, created: 0, updated: 0, merged: 0, outcomes: [] };
-  const record = (product: ProductRecord, outcome: UpsertOutcome) => {
+  const result: UpsertResult = {
+    total: 0,
+    created: 0,
+    updated: 0,
+    merged: 0,
+    barcode_reassigned: 0,
+    skipped_stale: 0,
+    outcomes: [],
+  };
+  const record = (product: ProductRecord, outcome: UpsertOutcome, displacedId?: string) => {
     result[outcome] += 1;
-    result.outcomes.push({ id: product.id, barcode: product.barcode, outcome });
+    result.outcomes.push({
+      id: product.id,
+      barcode: product.barcode,
+      outcome,
+      ...(displacedId ? { displacedId } : {}),
+    });
   };
   const now = Date.now();
 
@@ -184,17 +205,17 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
       if (existingById && existingByBarcode && existingById.id !== existingByBarcode.id) {
         // Compare parsed timestamps, not raw US-format strings (which sort wrong).
         // Missing timestamps are treated as oldest so any real date wins.
+        // The barcode belongs to another item; it moves to the incoming item only when
+        // the incoming record is at least as new as the row currently holding it.
         const incomingTs = row.updatedAtTs ?? -Infinity;
-        const existingTs = existingById.updated_at_ts ?? -Infinity;
-        const preferIncomingId = incomingTs >= existingTs;
-        if (preferIncomingId) {
-          deleteByBarcodeStmt.run(product.barcode);
-          updateByIdStmt.run(row);
-        } else {
-          deleteByIdStmt.run(product.id);
-          updateByBarcodeStmt.run(row);
+        const holderTs = existingByBarcode.updated_at_ts ?? -Infinity;
+        if (incomingTs < holderTs) {
+          record(product, "skipped_stale", existingByBarcode.id);
+          continue;
         }
-        record(product, "merged");
+        deleteByBarcodeStmt.run(product.barcode);
+        updateByIdStmt.run(row);
+        record(product, "merged", existingByBarcode.id);
         continue;
       }
 
@@ -205,8 +226,9 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
       }
 
       if (existingByBarcode) {
+        // A different item id already owns this barcode (shared UPC in NetSuite).
         updateByBarcodeStmt.run(row);
-        record(product, "updated");
+        record(product, "barcode_reassigned", existingByBarcode.id);
         continue;
       }
 
