@@ -233,7 +233,7 @@ Test it once: `sudo systemctl start price-checker-health-alert && journalctl -u 
 
 ### Nightly backups
 
-`scripts/backup-db.sh` makes an online copy with `sqlite3 <db> ".backup …"` (safe while the app is running), checks the copy with `PRAGMA quick_check`, gzips it to `price-checker-YYYYmmdd-HHMMSS.db.gz`, copies `public/kiosk-screensaver.png` next to it if present, and keeps the newest `BACKUP_KEEP` of each. With `BACKUP_REMOTE` set it also rsyncs the newest files off the VM. Any failure exits non-zero, so the timer unit shows **failed** (check with `systemctl list-timers` / `systemctl --failed`, or alert on it).
+`scripts/backup-db.sh` makes an online copy with `sqlite3 <db> "VACUUM INTO '…'"` (safe while the app is running: it reads one consistent snapshot, writers carry on, and the copy never restarts because of them; the copy is also compacted), checks the copy with `PRAGMA quick_check`, gzips it to `price-checker-YYYYmmdd-HHMMSS.db.gz`, copies `public/kiosk-screensaver.png` next to it if present (a failed logo copy only logs a warning, and retention and rsync still run), and keeps the newest `BACKUP_KEEP` of each. With `BACKUP_REMOTE` set it also rsyncs the newest files off the VM. Any failure exits non-zero, so the timer unit shows **failed** (check with `systemctl list-timers` / `systemctl --failed`, or alert on it).
 
 ```bash
 sudo apt install sqlite3 rsync
@@ -253,45 +253,73 @@ ls -lh /var/lib/price-checker-backups/
 | `BACKUP_REMOTE` | unset | rsync destination such as `backup@nas:/srv/backups/price-checker`. Uses ssh in batch mode: create a key for the service user (`sudo -u pricechecker ssh-keygen -t ed25519`, file under `/opt/pricechecker/.ssh/`), authorize it on the target, and connect once by hand (`sudo -u pricechecker ssh backup@nas true`) to accept the host key. Old files on the remote are not pruned; rotate them there. |
 | `SQLITE_PATH` | `<app>/data/price-checker.db` | Same variable the app uses. |
 
-Disk: a copy needs about the size of the database (≈550 MB) of free space while it is compressed. A gzipped copy is usually much smaller, and 14 are kept. A backup of a database that size takes tens of seconds and runs at idle I/O priority.
+Disk: a copy needs about the size of the database (≈550 MB) of free space while it is compressed. A gzipped copy is usually much smaller, and 14 are kept. A backup of a database that size takes tens of seconds and runs at idle I/O priority. The example unit stops a backup that is still running after 30 minutes (`TimeoutStartSec=30min`, e.g. a stalled rsync), and the unit then shows failed.
 
 ### Restore
 
-1. Pick a backup and check it first (as a user that can read the backup dir):
+Run the whole procedure in one root shell, so the variables carry from step to step. The backup holds the admin password hashes, so every copy stays private (`umask 077`, a `mktemp -d` work directory, never a fixed `/tmp` path).
+
+```bash
+sudo -i
+umask 077
+BACKUP=/var/lib/price-checker-backups/price-checker-YYYYmmdd-HHMMSS.db.gz   # the one to restore
+DATA=/opt/pricechecker/data
+```
+
+1. Stop the app so nothing writes during the swap. Celigo retries failed calls; anything synced after the backup time must be re-sent (step 5).
 
    ```bash
-   gunzip -c /var/lib/price-checker-backups/price-checker-YYYYmmdd-HHMMSS.db.gz > /tmp/restore.db
-   sqlite3 /tmp/restore.db "PRAGMA integrity_check;"     # must print: ok
+   systemctl stop price-checker
+   systemctl is-active price-checker      # must print: inactive
    ```
 
-2. Stop the app so nothing writes during the swap. Celigo retries failed calls; anything synced after the backup time must be re-sent (step 6).
+2. Decompress into a private work directory and check the copy:
 
    ```bash
-   sudo systemctl stop price-checker
+   WORK="$(mktemp -d)"                    # mode 700, unique name
+   gunzip -c "$BACKUP" > "$WORK/restore.db"
+   sqlite3 "$WORK/restore.db" "PRAGMA integrity_check;"     # must print: ok
    ```
 
-3. Move the current database **and its `-wal` / `-shm` files** aside. Never leave an old `-wal` next to a restored file: SQLite would replay it into the restored database and corrupt it.
+3. Move the live database **and its `-wal` / `-shm` files** into a new rollback directory. Never leave an old `-wal` next to a restored file: SQLite would replay it into the restored database and corrupt it. Files that don't exist are skipped; if moving one that does exist fails, stop here.
 
    ```bash
-   cd /opt/pricechecker/data
-   sudo mkdir -p pre-restore && sudo mv price-checker.db price-checker.db-wal price-checker.db-shm pre-restore/ 2>/dev/null; ls pre-restore
+   ROLLBACK="$(mktemp -d "$DATA/pre-restore-$(date +%Y%m%d-%H%M%S)-XXXXXX")" &&
+   ( for f in price-checker.db price-checker.db-wal price-checker.db-shm; do
+       if [ -e "$DATA/$f" ]; then mv -- "$DATA/$f" "$ROLLBACK/" || exit 1; fi
+     done ) &&
+   echo "OK: live files moved to $ROLLBACK" ||
+   echo "ABORT: a move failed. Do not continue; put back what moved (see Roll back)."
+   ls -la "$ROLLBACK"; ls -la "$DATA"     # $DATA must have no price-checker.db* left
    ```
 
-4. Put the restored copy in place with the service user as owner:
+4. Copy the restored file in, give it to the service user, and start the app:
 
    ```bash
-   sudo install -o pricechecker -g pricechecker -m 600 /tmp/restore.db /opt/pricechecker/data/price-checker.db
-   # Optional: restore the kiosk logo from the same night
-   sudo install -o pricechecker -g pricechecker -m 644 /var/lib/price-checker-backups/kiosk-screensaver-YYYYmmdd-HHMMSS.png /opt/pricechecker/public/kiosk-screensaver.png
-   ```
-
-5. Start and verify:
-
-   ```bash
-   sudo systemctl start price-checker
+   [ ! -e "$DATA/price-checker.db" ] &&
+   cp -- "$WORK/restore.db" "$DATA/price-checker.db" &&
+   chown pricechecker:pricechecker "$DATA/price-checker.db" &&
+   chmod 600 "$DATA/price-checker.db" &&
+   systemctl start price-checker
    curl -s http://127.0.0.1:3100/api/health
+   # Optional: restore the kiosk logo from the same night
+   install -o pricechecker -g pricechecker -m 644 /var/lib/price-checker-backups/kiosk-screensaver-YYYYmmdd-HHMMSS.png /opt/pricechecker/public/kiosk-screensaver.png
    ```
 
    The app switches the restored file back to WAL mode on open and runs any pending migrations.
 
-6. Catch up on changes since the backup: re-run the Celigo flow for the gap (or a full export), or import a full NetSuite CSV on `/admin/upload`. Then run the NetSuite compare on `/admin/data-quality/compare` to confirm nothing is missing. Remove `data/pre-restore/` and `/tmp/restore.db` once you're satisfied.
+5. Catch up on changes since the backup: re-run the Celigo flow for the gap (or a full export), or import a full NetSuite CSV on `/admin/upload`. Then run the NetSuite compare on `/admin/data-quality/compare` to confirm nothing is missing. Once you're satisfied, remove the work copy and the rollback directory: `rm -rf -- "$WORK" "$ROLLBACK"`.
+
+#### Roll back
+
+To return to the database as it was before the restore (also after an aborted step 3), put the rollback directory's files back. Check that `$ROLLBACK` really holds the old files before deleting anything. In a new shell, find it with `ls -d /opt/pricechecker/data/pre-restore-*`.
+
+```bash
+systemctl stop price-checker
+ls -la "$ROLLBACK"                         # the pre-restore price-checker.db (+ -wal/-shm)
+rm -f -- "$DATA/price-checker.db" "$DATA/price-checker.db-wal" "$DATA/price-checker.db-shm"
+mv -- "$ROLLBACK"/price-checker.db* "$DATA/"
+chown pricechecker:pricechecker "$DATA"/price-checker.db*
+systemctl start price-checker
+curl -s http://127.0.0.1:3100/api/health
+```

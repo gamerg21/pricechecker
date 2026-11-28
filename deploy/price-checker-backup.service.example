@@ -25,6 +25,8 @@ EnvironmentFile=-/opt/pricechecker/.env
 StateDirectory=price-checker-backups
 StateDirectoryMode=0700
 ExecStart=/opt/pricechecker/scripts/backup-db.sh
+# A oneshot has no start timeout by default; stop a hung backup (e.g. a stalled rsync).
+TimeoutStartSec=30min
 Nice=10
 IOSchedulingClass=idle
 NoNewPrivileges=true

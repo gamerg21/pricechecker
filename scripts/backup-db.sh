@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Nightly SQLite backup for Price Checker (see deploy/price-checker-backup.timer).
 #
-#   1. sqlite3 "<db>" ".backup <dir>/price-checker-YYYYmmdd-HHMMSS.db"  (online, safe
-#      while the app is running in WAL mode)
+#   1. sqlite3 "<db>" "VACUUM INTO '<dir>/price-checker-YYYYmmdd-HHMMSS.db'"  (online:
+#      one read transaction on a consistent snapshot, so writers in WAL mode carry
+#      on and the copy never restarts because of them)
 #   2. PRAGMA quick_check on the copy (must print "ok")
 #   3. gzip the copy and verify the archive
-#   4. copy public/kiosk-screensaver.png alongside it, if present
+#   4. copy public/kiosk-screensaver.png alongside it, if present (a failure here
+#      only warns: the database backup is what matters)
 #   5. keep the newest BACKUP_KEEP of each
 #   6. optionally rsync the newest files to BACKUP_REMOTE
 #
@@ -45,7 +47,9 @@ mkdir -p "$BACKUP_DIR"
 stamp="$(date +%Y%m%d-%H%M%S)"
 dest="$BACKUP_DIR/price-checker-$stamp.db"
 [[ -e "$dest" || -e "$dest.gz" ]] && fail "backup already exists: $dest"
-[[ "$dest" != *"'"* ]] || fail "BACKUP_DIR must not contain a single quote"
+# SQL string literal: double any single quote in the path.
+sq="'"
+dest_sql="'${dest//$sq/$sq$sq}'"
 
 finished=0
 cleanup() {
@@ -58,12 +62,12 @@ trap cleanup EXIT
 
 started=$SECONDS
 log "backing up $DB -> $dest.gz"
-# .timeout waits for a busy lock instead of failing; the path is single-quoted for
-# the sqlite3 dot-command parser.
-sqlite3 -cmd ".timeout 30000" "$DB" ".backup '$dest'" || fail "sqlite3 .backup failed"
+# .timeout waits for a busy lock instead of failing. VACUUM INTO writes a compacted
+# copy from a single read snapshot.
+sqlite3 -cmd ".timeout 30000" "$DB" "VACUUM INTO $dest_sql" || fail "sqlite3 VACUUM INTO failed"
 
-# The copy inherits WAL mode; switch it to a single self-contained file (no -wal/-shm
-# siblings). The app switches it back to WAL when it opens a restored copy.
+# Make sure the copy is a single self-contained file (no -wal/-shm siblings). The app
+# switches it back to WAL when it opens a restored copy.
 sqlite3 "$dest" "PRAGMA journal_mode=DELETE;" >/dev/null || fail "could not set journal mode on the copy"
 # Some builds (e.g. macOS) leave an empty -shm behind; the copy no longer uses it.
 rm -f -- "$dest-wal" "$dest-shm"
@@ -78,9 +82,14 @@ log "ok: $dest.gz ($size bytes, $((SECONDS - started)) s)"
 
 shot=""
 if [[ -f "$SCREENSAVER" ]]; then
-  shot="$BACKUP_DIR/kiosk-screensaver-$stamp.png"
-  cp -p "$SCREENSAVER" "$shot" || fail "could not copy $SCREENSAVER"
-  log "copied screensaver logo -> $shot"
+  if cp -p "$SCREENSAVER" "$BACKUP_DIR/kiosk-screensaver-$stamp.png"; then
+    shot="$BACKUP_DIR/kiosk-screensaver-$stamp.png"
+    log "copied screensaver logo -> $shot"
+  else
+    # Not fatal: retention and the off-site copy of the database still run.
+    rm -f -- "$BACKUP_DIR/kiosk-screensaver-$stamp.png"
+    echo "backup-db: WARNING: could not copy $SCREENSAVER; continuing without it" >&2
+  fi
 fi
 
 # Retention: names sort chronologically, so keep the last BACKUP_KEEP of each kind.
