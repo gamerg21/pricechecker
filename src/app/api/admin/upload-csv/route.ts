@@ -110,13 +110,15 @@ export async function POST(request: Request) {
   let createdCount = 0;
   let updatedCount = 0;
   let skippedStaleCount = 0;
+  let priceChangeCount = 0;
   let barcodeConflicts: { id: string; barcode: string; displacedId?: string; outcome: string }[] = [];
   try {
-    const result = upsertProductsDetailed(normalizedProducts);
+    const result = upsertProductsDetailed(normalizedProducts, { source: "csv" });
     count = result.total;
     createdCount = result.created;
     updatedCount = result.updated + result.merged + result.barcode_reassigned;
     skippedStaleCount = result.skipped_stale;
+    priceChangeCount = result.price_changes;
     barcodeConflicts = result.outcomes
       .filter((o) => o.displacedId)
       .map(({ id, barcode, displacedId, outcome }) => ({ id, barcode, displacedId, outcome }));
@@ -137,6 +139,7 @@ export async function POST(request: Request) {
     upsertedCount: count,
     createdCount,
     updatedCount,
+    priceChangeCount,
     skippedRows: skipped,
     skippedStaleCount,
     dedupedWithinBatch,

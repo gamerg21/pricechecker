@@ -145,6 +145,55 @@ db.exec(`
   ON products(created_at_ts) WHERE created_at_ts IS NOT NULL;
 `);
 
+// Migration (1.2): last time a sync or CSV import wrote this product (epoch ms).
+// Backfilled once to updated_at_ts (the source's last-modified time, a lower bound
+// on when it was last received) or now. The UPDATE touches only NULL rows, so it
+// is a no-op after the first start.
+addColumnIfMissing("products", "last_seen_at", "INTEGER");
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_products_last_seen
+  ON products(last_seen_at);
+`);
+// Read-only check first (uses the index) so normal starts never take the write lock.
+if (db.prepare(`SELECT 1 FROM products WHERE last_seen_at IS NULL LIMIT 1`).get()) {
+  db.prepare(
+    `UPDATE products SET last_seen_at = COALESCE(updated_at_ts, @now) WHERE last_seen_at IS NULL`,
+  ).run({ now: Date.now() });
+}
+// Small partial index for the data-quality "price <= 0" list.
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_products_nonpositive_price
+  ON products(price) WHERE price <= 0;
+`);
+
+// Price history (1.2): one row per retail/wholesale change on an existing product.
+// Never pruned. No foreign key so history survives merges and removals.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS product_price_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id TEXT NOT NULL,
+    barcode TEXT NOT NULL,
+    old_price REAL,
+    new_price REAL,
+    old_wholesale REAL,
+    new_wholesale REAL,
+    source TEXT NOT NULL CHECK (source IN ('sync', 'csv')),
+    changed_at INTEGER NOT NULL
+  );
+`);
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_price_history_changed
+  ON product_price_history(changed_at DESC);
+`);
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_price_history_product
+  ON product_price_history(product_id, changed_at DESC);
+`);
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_price_history_barcode
+  ON product_price_history(barcode, changed_at DESC);
+`);
+
 // Migration: structured observability columns on api_activity.
 // All nullable so existing rows are untouched; no table rewrite.
 addColumnIfMissing("api_activity", "request_id", "TEXT");
@@ -171,6 +220,15 @@ db.exec(`
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_api_activity_item_created
   ON api_activity(item_id, created_at) WHERE item_id IS NOT NULL;
+`);
+
+// Partial index (1.2) for the data-quality barcode-conflict view. Only single-record
+// sync rows with these outcomes are indexed, so it stays tiny. The query must repeat
+// this WHERE clause exactly for SQLite to use it.
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_api_activity_barcode_conflicts
+  ON api_activity(created_at, barcode)
+  WHERE outcome IN ('barcode_reassigned', 'merged', 'skipped_stale');
 `);
 
 // Daily rollup so history survives retention pruning of raw rows.
