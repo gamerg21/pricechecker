@@ -53,11 +53,12 @@ export function logAdminAction(ctx: AdminContext, entry: AdminLogEntry): void {
  * gates /admin/*, but pages that read the DB re-check the session themselves.
  */
 export async function requireAdminSession(): Promise<{ username: string }> {
+  // The proxy only verifies the JWT signature. auth() also runs the jwt callback in
+  // auth.ts, which returns no session when the account was removed or its password
+  // changed. The cookie is still present then, so send the user to the route that
+  // clears it (redirecting to /admin/login would bounce back here via the proxy).
   const session = await auth();
-  if (!session?.user) redirect("/admin/login");
-  const username = session.user.name ?? "";
-  // Sessions are JWTs, so a removed user's cookie stays valid until it expires.
-  // Re-check the account and clear the session if it no longer exists.
+  const username = session?.user?.name ?? "";
   if (!username || !findUserByUsername(username)) redirect(SESSION_ENDED_PATH);
   return { username };
 }

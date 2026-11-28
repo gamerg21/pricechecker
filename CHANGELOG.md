@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.1.1 - 2026-11-28
+
+Security and data-integrity fixes from a multi-reviewer audit of the admin side.
+
+### Security
+- Every admin API route (CSV import, logo upload, kiosk settings, product list) and admin page now re-checks the signed-in account. In 1.1.0, CSV import, logo upload, kiosk settings and the product list only checked the session token, so a removed admin could keep using them.
+- Removing an admin or changing their password now ends that account's existing sessions everywhere.
+- Admin sessions expire after 12 hours of inactivity (was the 30-day default). The limit is shared by the edge proxy, which re-issues the session cookie on each admin request.
+- Failed sign-ins are throttled (5 per username, plus a best-effort 20 per IP, in 15 minutes) on both the login page and the direct credentials endpoint, including parallel attempts; every attempt is audited. Throttled attempts don't extend the lockout.
+- Unknown usernames take as long to reject as wrong passwords, so valid usernames can't be discovered by timing.
+- `/api/sync/products` fails closed: a production server without `SYNC_API_KEY` rejects syncs with `503` instead of accepting unauthenticated writes. Keys are compared in constant time.
+- Screensaver logo uploads accept only PNG, JPEG, or WEBP, checked by file signature; SVG is no longer accepted.
+- Admin audit rows (successful sign-ins, user and settings changes, imports) are kept at least 365 days regardless of the activity retention setting. Failed, throttled and rejected sign-ins follow the normal error retention.
+
+### Fixed
+- A record with a missing, malformed (blank, `N/A`, `1.2.3`, `1e2`) or negative retail price is rejected with reason `missing: price` instead of being stored as $0.00 or a misread amount. An explicit 0 from the source is still accepted. CSV rows with a blank price are now skipped instead of imported at $0.
+- Sign-in audit rows record the real request duration (an earlier 1.1.1 build recorded a bogus value).
+- When an incoming record's barcode belongs to a different item id, the sync logs a distinct `barcode_reassigned` outcome with the displaced item id instead of a plain "updated".
+- Shared-barcode conflicts never let older data overwrite newer data: an incoming record must be at least as new as every stored row it would replace, otherwise it is logged as `skipped_stale` and nothing changes. Newer records are logged as `merged` or `barcode_reassigned` with the displaced id. Records with no source last-modified date never displace another item, lose to dated rows when de-duplicating a batch, and are stored without a timestamp so any dated record can replace them. `upsertedCount` no longer counts skipped records; sync and CSV responses include `skippedStaleCount`, shown on the CSV import page.
+
+### Notes
+- After upgrading, existing admin sessions end and admins sign in again once. Changing your own password also signs you out.
+- Celigo: an item whose price is removed in NetSuite is rejected (`missing: price`) and keeps its last synced price until fixed at the source.
+- Known limitation: a password reset made from the command line in the instant between a sign-in's final account check and session issue can leave a success row for a sign-in that was then refused (audit only; no session is issued).
+- Known limitation: when two items share a UPC and the newer one later loses that UPC upstream (cleared or inactivated), the other item is logged as `skipped_stale` on every sync and the barcode keeps the old item's data. Re-saving the remaining item in NetSuite (newer Last Modified) resolves it; v1.2's compare report and data-quality page surface these cases.
+- Previous release: `v1.1.0`
+
 ## 1.1.0 - 2026-11-28
 
 ### Added
@@ -15,7 +42,6 @@
 - Optional `NETSUITE_ACCOUNT_ID` setting turns NetSuite item ids in the admin views into links.
 
 ### Changed
-- Admin sessions are re-checked against the users table, so a removed admin is signed out on their next request instead of when their session token expires.
 - `/api/sync/products` returns 400 instead of 500 for a JSON `null`/non-object body.
 - nginx example forwards `X-Request-ID` for log correlation.
 

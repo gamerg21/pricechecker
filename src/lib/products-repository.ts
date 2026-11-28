@@ -45,8 +45,13 @@ const updateByIdStmt = db.prepare(`
       wholesale_price = @wholesalePrice,
       currency = @currency,
       image_url = @imageUrl,
-      updated_at = @updatedAt,
-      updated_at_ts = @updatedAtTs
+      -- An undated record keeps the stored source date (text and timestamp together),
+      -- so the admin "Updated" column displays and sorts by the same value.
+      updated_at = CASE
+        WHEN @updatedAtTs IS NULL AND updated_at_ts IS NOT NULL THEN updated_at
+        ELSE @updatedAt
+      END,
+      updated_at_ts = COALESCE(@updatedAtTs, updated_at_ts)
   WHERE id = @id;
 `);
 
@@ -60,12 +65,16 @@ const updateByBarcodeStmt = db.prepare(`
       wholesale_price = @wholesalePrice,
       currency = @currency,
       image_url = @imageUrl,
-      updated_at = @updatedAt,
-      updated_at_ts = @updatedAtTs
+      -- An undated record keeps the stored source date (text and timestamp together),
+      -- so the admin "Updated" column displays and sorts by the same value.
+      updated_at = CASE
+        WHEN @updatedAtTs IS NULL AND updated_at_ts IS NOT NULL THEN updated_at
+        ELSE @updatedAt
+      END,
+      updated_at_ts = COALESCE(@updatedAtTs, updated_at_ts)
   WHERE barcode = @barcode;
 `);
 
-const deleteByIdStmt = db.prepare("DELETE FROM products WHERE id = ?");
 const deleteByBarcodeStmt = db.prepare("DELETE FROM products WHERE barcode = ?");
 
 const countStmt = db.prepare("SELECT COUNT(*) AS total FROM products");
@@ -148,25 +157,47 @@ export function findProductByBarcode(barcode: string): ProductRecord | null {
   return row ? rowToProduct(row) : null;
 }
 
-export type UpsertOutcome = "created" | "updated" | "merged";
+export type UpsertOutcome =
+  | "created"
+  | "updated"
+  | "merged"
+  /** The barcode belonged to a different item id; that row now holds the incoming item. */
+  | "barcode_reassigned"
+  /** Incoming record was older than the stored one it conflicted with; nothing written. */
+  | "skipped_stale";
 
 export type UpsertResult = {
-  /** Number of records written (same as the legacy upsertProducts return value). */
+  /** Number of records written (excludes skipped_stale). */
   total: number;
   created: number;
   updated: number;
   /** id and barcode matched two different existing rows; one was folded into the other. */
   merged: number;
-  /** Per-record outcome, in input order. */
-  outcomes: { id: string; barcode: string; outcome: UpsertOutcome }[];
+  barcode_reassigned: number;
+  skipped_stale: number;
+  /** Per-record outcome, in input order. `displacedId` is the item id that lost the barcode. */
+  outcomes: { id: string; barcode: string; outcome: UpsertOutcome; displacedId?: string }[];
 };
 
 /** Upsert products and report which were new vs updated. */
 export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult {
-  const result: UpsertResult = { total: 0, created: 0, updated: 0, merged: 0, outcomes: [] };
-  const record = (product: ProductRecord, outcome: UpsertOutcome) => {
+  const result: UpsertResult = {
+    total: 0,
+    created: 0,
+    updated: 0,
+    merged: 0,
+    barcode_reassigned: 0,
+    skipped_stale: 0,
+    outcomes: [],
+  };
+  const record = (product: ProductRecord, outcome: UpsertOutcome, displacedId?: string) => {
     result[outcome] += 1;
-    result.outcomes.push({ id: product.id, barcode: product.barcode, outcome });
+    result.outcomes.push({
+      id: product.id,
+      barcode: product.barcode,
+      outcome,
+      ...(displacedId ? { displacedId } : {}),
+    });
   };
   const now = Date.now();
 
@@ -175,26 +206,33 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
       // Augment with the sortable epoch derived from the US-format updatedAt.
       const row = {
         ...product,
-        updatedAtTs: usDateToEpoch(product.updatedAt),
+        // Undated records store no timestamp, so they rank oldest in later conflicts
+        // instead of looking newest because of their import time.
+        updatedAtTs: product.updatedAtFromSource === false ? null : usDateToEpoch(product.updatedAt),
         createdAtTs: now,
       };
       const existingById = findByIdStmt.get(product.id) as ProductRow | undefined;
+      const incomingUndated = product.updatedAtFromSource === false || row.updatedAtTs == null;
       const existingByBarcode = findByBarcodeStmt.get(product.barcode) as ProductRow | undefined;
 
       if (existingById && existingByBarcode && existingById.id !== existingByBarcode.id) {
-        // Compare parsed timestamps, not raw US-format strings (which sort wrong).
-        // Missing timestamps are treated as oldest so any real date wins.
+        // The barcode belongs to another item. The incoming record wins only when it is
+        // at least as new as BOTH stored rows it would overwrite (its own row and the
+        // barcode holder). Compare parsed timestamps, not raw US-format strings.
+        // Unparseable timestamps count as oldest, and a record with no source
+        // last-modified date can't prove it's newer, so it never displaces another item.
         const incomingTs = row.updatedAtTs ?? -Infinity;
-        const existingTs = existingById.updated_at_ts ?? -Infinity;
-        const preferIncomingId = incomingTs >= existingTs;
-        if (preferIncomingId) {
-          deleteByBarcodeStmt.run(product.barcode);
-          updateByIdStmt.run(row);
-        } else {
-          deleteByIdStmt.run(product.id);
-          updateByBarcodeStmt.run(row);
+        const newestStoredTs = Math.max(
+          existingByBarcode.updated_at_ts ?? -Infinity,
+          existingById.updated_at_ts ?? -Infinity,
+        );
+        if (incomingUndated || incomingTs < newestStoredTs) {
+          record(product, "skipped_stale", existingByBarcode.id);
+          continue;
         }
-        record(product, "merged");
+        deleteByBarcodeStmt.run(product.barcode);
+        updateByIdStmt.run(row);
+        record(product, "merged", existingByBarcode.id);
         continue;
       }
 
@@ -205,8 +243,16 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
       }
 
       if (existingByBarcode) {
+        // A different item id already owns this barcode (shared UPC in NetSuite).
+        // Only take it over with data at least as new, so two items sharing a UPC
+        // don't overwrite each other with stale data on alternating syncs.
+        const incomingTs = row.updatedAtTs ?? -Infinity;
+        if (incomingUndated || incomingTs < (existingByBarcode.updated_at_ts ?? -Infinity)) {
+          record(product, "skipped_stale", existingByBarcode.id);
+          continue;
+        }
         updateByBarcodeStmt.run(row);
-        record(product, "updated");
+        record(product, "barcode_reassigned", existingByBarcode.id);
         continue;
       }
 
@@ -215,7 +261,8 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
     }
   });
   transaction(products);
-  result.total = products.length;
+  // Records written; skipped_stale records changed nothing.
+  result.total = products.length - result.skipped_stale;
   return result;
 }
 

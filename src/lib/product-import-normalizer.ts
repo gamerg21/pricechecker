@@ -5,8 +5,10 @@ function isPlaceholderBarcode(barcode: string): boolean {
   return normalized.length === 0 || normalized === "0" || normalized === "NO UPC";
 }
 
-function toComparableDate(value: string): number {
-  const ms = Date.parse(value);
+/** Source timestamp in ms; undated records (import time filled in) rank oldest. */
+function toComparableDate(product: ProductRecord): number {
+  if (product.updatedAtFromSource === false) return Number.NEGATIVE_INFINITY;
+  const ms = Date.parse(product.updatedAt);
   return Number.isNaN(ms) ? Number.NEGATIVE_INFINITY : ms;
 }
 
@@ -20,8 +22,8 @@ function scoreProduct(product: ProductRecord): number {
 }
 
 function preferIncoming(current: ProductRecord, incoming: ProductRecord): boolean {
-  const currentDate = toComparableDate(current.updatedAt);
-  const incomingDate = toComparableDate(incoming.updatedAt);
+  const currentDate = toComparableDate(current);
+  const incomingDate = toComparableDate(incoming);
   if (incomingDate !== currentDate) return incomingDate > currentDate;
 
   const currentScore = scoreProduct(current);

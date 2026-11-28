@@ -6,6 +6,12 @@ export const authConfig: NextAuthConfig = {
   pages: {
     signIn: "/admin/login",
   },
+  // Shared by the edge proxy and the Node instance: the proxy re-issues the session
+  // cookie on every admin request, so the lifetime must be set here, not only in auth.ts.
+  session: {
+    strategy: "jwt",
+    maxAge: 12 * 60 * 60, // 12 hours without activity
+  },
   callbacks: {
     authorized({ auth, request: { nextUrl } }) {
       const isLoggedIn = !!auth?.user;

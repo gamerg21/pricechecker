@@ -56,26 +56,28 @@ export function usDateToEpoch(value: string | null | undefined): number | null {
 }
 
 // One-time backfill of updated_at_ts for rows imported before this column existed.
-// Cheap no-op once populated (the COUNT short-circuits).
+// Guarded by a flag: rows synced later without a source Last Modified date keep a
+// NULL timestamp on purpose (they rank oldest), and must not be re-stamped from
+// their text updated_at (the import time) on every restart.
 {
-  const pending = (
-    db
-      .prepare(`SELECT COUNT(*) AS c FROM products WHERE updated_at_ts IS NULL`)
-      .get() as { c: number }
-  ).c;
-  if (pending > 0) {
-    const rows = db
-      .prepare(`SELECT id, updated_at FROM products WHERE updated_at_ts IS NULL`)
-      .all() as { id: string; updated_at: string }[];
-    const upd = db.prepare(
-      `UPDATE products SET updated_at_ts = @ts WHERE id = @id`,
-    );
-    const tx = db.transaction((items: typeof rows) => {
-      for (const r of items) {
-        upd.run({ id: r.id, ts: usDateToEpoch(r.updated_at) });
-      }
-    });
-    tx(rows);
+  // app_settings is created again (idempotently) further down with the other tables.
+  db.exec(`CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+  const flagKey = "productsUpdatedTsBackfilledAt";
+  const getFlag = db.prepare(`SELECT 1 FROM app_settings WHERE key = ?`);
+  // Cheap read-only check first so normal starts never take the write lock.
+  if (!getFlag.get(flagKey)) {
+    // Check, backfill and set the flag in one IMMEDIATE transaction, so a second
+    // process starting at the same time can't import an undated row between our
+    // flag check and our scan (and get it re-stamped with its import time).
+    const select = db.prepare(`SELECT id, updated_at FROM products WHERE updated_at_ts IS NULL`);
+    const upd = db.prepare(`UPDATE products SET updated_at_ts = @ts WHERE id = @id`);
+    const setFlag = db.prepare(`INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)`);
+    db.transaction(() => {
+      if (getFlag.get(flagKey)) return;
+      const rows = select.all() as { id: string; updated_at: string }[];
+      for (const r of rows) upd.run({ id: r.id, ts: usDateToEpoch(r.updated_at) });
+      setFlag.run(flagKey, new Date().toISOString());
+    }).immediate();
   }
 }
 

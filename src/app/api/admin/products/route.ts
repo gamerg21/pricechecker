@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { adminApiGuard } from "@/lib/admin-audit";
 import {
   isProductSortKey,
   listProductsPage,
@@ -16,6 +17,8 @@ function parseDir(raw: string | null): SortDirection {
 }
 
 export async function GET(request: Request) {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
   const { searchParams } = new URL(request.url);
   const limitParam = Number(searchParams.get("limit") ?? "100");
   const limit = Number.isNaN(limitParam) ? 100 : limitParam;

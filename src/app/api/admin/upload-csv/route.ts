@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
-import { getAdminContext, logAdminAction, type AdminContext } from "@/lib/admin-audit";
+import {
+  adminApiGuard,
+  getAdminContext,
+  logAdminAction,
+  type AdminContext,
+} from "@/lib/admin-audit";
 import { parseCsv, rowToRecord } from "@/lib/csv-parser";
 import { celigoRecordToProduct } from "@/lib/celigo-mapper";
 import { normalizeImportBatch } from "@/lib/product-import-normalizer";
@@ -20,6 +25,8 @@ function logUpload(
 }
 
 export async function POST(request: Request) {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
   const ctx = await getAdminContext(request);
   let formData: FormData;
   try {
@@ -102,11 +109,17 @@ export async function POST(request: Request) {
   let count: number;
   let createdCount = 0;
   let updatedCount = 0;
+  let skippedStaleCount = 0;
+  let barcodeConflicts: { id: string; barcode: string; displacedId?: string; outcome: string }[] = [];
   try {
     const result = upsertProductsDetailed(normalizedProducts);
     count = result.total;
     createdCount = result.created;
-    updatedCount = result.updated + result.merged;
+    updatedCount = result.updated + result.merged + result.barcode_reassigned;
+    skippedStaleCount = result.skipped_stale;
+    barcodeConflicts = result.outcomes
+      .filter((o) => o.displacedId)
+      .map(({ id, barcode, displacedId, outcome }) => ({ id, barcode, displacedId, outcome }));
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";
     logUpload(ctx, 500, "error", "CSV upload failed: database error during upsert", {
@@ -125,7 +138,10 @@ export async function POST(request: Request) {
     createdCount,
     updatedCount,
     skippedRows: skipped,
+    skippedStaleCount,
     dedupedWithinBatch,
+    barcodeConflictCount: barcodeConflicts.length,
+    barcodeConflicts: barcodeConflicts.slice(0, 100),
     totalProducts,
     batchSize: normalizedProducts.length,
     originalBatchSize: products.length,
@@ -138,6 +154,7 @@ export async function POST(request: Request) {
     createdCount,
     updatedCount,
     skippedRows: skipped,
+    skippedStaleCount,
     dedupedWithinBatch,
     totalProducts,
   });

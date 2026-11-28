@@ -1,7 +1,12 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { NextResponse } from "next/server";
-import { getAdminContext, logAdminAction, type AdminContext } from "@/lib/admin-audit";
+import {
+  adminApiGuard,
+  getAdminContext,
+  logAdminAction,
+  type AdminContext,
+} from "@/lib/admin-audit";
 import { setKioskScreensaverImageUploadedAt } from "@/lib/app-settings-repository";
 
 const ROUTE = "/api/admin/upload-logo";
@@ -10,8 +15,16 @@ const ALLOWED_TYPES = new Set([
   "image/png",
   "image/jpeg",
   "image/webp",
-  "image/svg+xml",
 ]);
+
+/** PNG, JPEG, or WEBP by magic bytes. */
+function isRasterImage(b: Uint8Array): boolean {
+  const ascii = (from: number, to: number) => String.fromCharCode(...b.subarray(from, to));
+  const png = b.length > 8 && b[0] === 0x89 && ascii(1, 4) === "PNG";
+  const jpeg = b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+  const webp = b.length > 12 && ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP";
+  return png || jpeg || webp;
+}
 
 function logUpload(
   ctx: AdminContext,
@@ -25,6 +38,8 @@ function logUpload(
 }
 
 export async function POST(request: Request) {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
   const ctx = await getAdminContext(request);
   let formData: FormData;
   try {
@@ -54,13 +69,22 @@ export async function POST(request: Request) {
       mimeType: file.type,
     });
     return NextResponse.json(
-      { error: "Use a PNG, JPG, WEBP, or SVG image." },
+      { error: "Use a PNG, JPG, or WEBP image." },
       { status: 400 },
     );
   }
 
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  // The browser-supplied MIME type is not trusted; check the file signature too.
+  if (!isRasterImage(bytes)) {
+    logUpload(ctx, 400, "error", "Logo upload rejected: file content is not a PNG, JPG, or WEBP image", {
+      fileName: file.name,
+      mimeType: file.type,
+    });
+    return NextResponse.json({ error: "Use a PNG, JPG, or WEBP image." }, { status: 400 });
+  }
+
   try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
     const publicDir = path.join(process.cwd(), "public");
     const destination = path.join(publicDir, "kiosk-screensaver.png");
 
