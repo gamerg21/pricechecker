@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.0 - unreleased
+## 1.2.0 - 2026-11-28
 
 Data quality and operations: find items the sync silently misses, see price changes, and get told when sync stops.
 
