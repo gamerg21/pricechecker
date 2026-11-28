@@ -1,6 +1,8 @@
 import Link from "next/link";
 import { requireAdminSession } from "@/lib/admin-audit";
 import { getRouteHealth, type DailyPoint } from "@/lib/api-activity-repository";
+import { getLastCompareSummary } from "@/lib/app-settings-repository";
+import { getHealthReport } from "@/lib/health";
 import { countProductsCreatedInLastDays, getProductCount } from "@/lib/products-repository";
 import { formatAgo, formatUtc } from "./_components/admin-nav";
 
@@ -13,6 +15,11 @@ const adminLinks = [
     href: "/admin/products",
     title: "Products",
     description: "Browse and search the local product catalog.",
+  },
+  {
+    href: "/admin/data-quality",
+    title: "Data quality",
+    description: "Barcode conflicts, $0 prices, stale items, price history, NetSuite compare.",
   },
   {
     href: "/admin/upload",
@@ -165,6 +172,11 @@ export default async function AdminHomePage() {
   const errorRatePct = (health.errorRate24h * 100).toFixed(2);
   const staleMs = health.msSinceLastSuccess ?? Infinity;
   const syncTone = staleMs > 6 * 60 * 60 * 1000 ? "bad" : staleMs > 60 * 60 * 1000 ? "warn" : "good";
+  const healthReport = await getHealthReport();
+  const compare = getLastCompareSummary();
+  const compareIssues = compare
+    ? compare.counts.missingLocally + compare.counts.localNotInExport + compare.counts.barcodeMismatches
+    : 0;
 
   return (
     <main className="p-4 text-slate-900 sm:p-6">
@@ -178,7 +190,14 @@ export default async function AdminHomePage() {
           </div>
         </header>
 
-        <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+        <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <Tile
+            label="Health"
+            value={healthReport.status}
+            hint={healthReport.reasons.join("; ") || "Sync fresh, error rate normal"}
+            tone={healthReport.status === "ok" ? "good" : healthReport.status === "degraded" ? "warn" : "bad"}
+            href="/api/health"
+          />
           <Tile
             label="Syncs OK (24h)"
             value={health.ok24h.toLocaleString()}
@@ -212,6 +231,17 @@ export default async function AdminHomePage() {
             value={newProducts7d.toLocaleString()}
             hint="First-seen since tracking began"
           />
+          <Tile
+            label="Last NetSuite compare"
+            value={compare ? formatAgo(compare.comparedAt) : "never"}
+            hint={
+              compare
+                ? `${compare.counts.missingLocally.toLocaleString()} missing locally · ${compare.counts.localNotInExport.toLocaleString()} not in export`
+                : "Upload a full export on Data quality"
+            }
+            tone={!compare ? "warn" : compareIssues > 0 ? "warn" : "good"}
+            href="/admin/data-quality#compare"
+          />
         </section>
 
         <section className="grid gap-4 lg:grid-cols-2">
@@ -229,7 +259,7 @@ export default async function AdminHomePage() {
           />
         </section>
 
-        <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
+        <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
           {adminLinks.map((link) => (
             <Link
               key={link.href}
