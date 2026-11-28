@@ -76,11 +76,14 @@ curl_config_quote() {
 body=""
 http_code="000"
 # --retry covers timeouts and 408/429/5xx answers; --retry-connrefused also covers
-# the app restarting. Without --fail, the last answer's body and code are kept.
-if out="$(curl -sS --max-time 15 --retry 3 --retry-connrefused --retry-delay 5 \
-  -w '\n%{http_code}' "$HEALTH_URL" 2>/dev/null)"; then
-  http_code="${out##*$'\n'}"
-  body="${out%$'\n'*}"
+# the app restarting. The body goes to a file that curl truncates before each retry,
+# so only the final answer is parsed (stdout would hold every attempt's body).
+probe_file="$(mktemp)"
+trap 'rm -f -- "$probe_file"' EXIT
+if code="$(curl -sS --max-time 15 --retry 3 --retry-connrefused --retry-delay 5 \
+  -o "$probe_file" -w '%{http_code}' "$HEALTH_URL" 2>/dev/null)"; then
+  http_code="$code"
+  body="$(cat -- "$probe_file")"
 fi
 
 if command -v jq >/dev/null 2>&1; then
@@ -181,14 +184,17 @@ fi
 
 # Only a 2xx counts as delivered: a 3xx (redirect not followed) or any error keeps the
 # old state so the next run retries.
+# Delivered only when curl itself succeeded (no transfer error such as a truncated
+# response) AND the answer is a 2xx.
+post_rc=0
 post_code="$(printf '%s\n' "$curl_config" | curl -sS --max-time 15 -K - -X POST \
   -H "Content-Type: ${content_type}" ${headers[@]+"${headers[@]}"} \
-  --data-binary "$payload" -o /dev/null -w '%{http_code}' || true)"
-if [[ "$post_code" =~ ^2[0-9][0-9]$ ]]; then
+  --data-binary "$payload" -o /dev/null -w '%{http_code}')" || post_rc=$?
+if [[ "$post_rc" -eq 0 && "$post_code" =~ ^2[0-9][0-9]$ ]]; then
   log "alert sent: ${message}"
   echo "$status" >"$STATE_FILE"
   rm -f -- "$PENDING_FILE"
 else
-  log "ERROR: webhook POST failed (HTTP ${post_code:-none}); will retry on the next run"
+  log "ERROR: webhook POST failed (HTTP ${post_code:-none}, curl exit ${post_rc}); will retry on the next run"
   exit 1
 fi

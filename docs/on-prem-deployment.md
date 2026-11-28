@@ -313,35 +313,58 @@ DATA=/opt/pricechecker/data
 
 #### Undo an aborted step 3
 
-If step 3 printed ABORT, some live files moved and at least one did not. The files still in `$DATA` are part of the live database (a `-wal` there can hold committed data). **Do not delete anything.** Move back only what moved, without overwriting:
+If step 3 printed ABORT, some live files moved and at least one did not. The files still in `$DATA` are part of the live database (a `-wal` there can hold committed data). **Do not delete anything.** The block below moves back only what moved, never overwrites, and starts the app only if every original file is back; otherwise it stops and leaves the app stopped for you to resolve by hand.
 
 ```bash
 DATA=/opt/pricechecker/data
 ROLLBACK=/opt/pricechecker/data/pre-restore-...   # the directory step 3 created
-ls -la "${ROLLBACK:?}" "${DATA:?}"
-for f in "${ROLLBACK:?}"/price-checker.db*; do
-  [ -e "$f" ] || continue
-  [ -e "${DATA:?}/$(basename "$f")" ] && { echo "STOP: $(basename "$f") exists in both places; resolve by hand"; continue; }
-  mv -n -- "$f" "${DATA:?}/"
-done
-ls -la "$DATA"                             # all original price-checker.db* back in place
-systemctl start price-checker
+(
+  set -euo pipefail
+  : "${DATA:?}" "${ROLLBACK:?}"
+  systemctl is-active --quiet price-checker && { echo "STOP: the app is running"; exit 1; }
+  shopt -s nullglob
+  for f in "$ROLLBACK"/price-checker.db*; do
+    name="$(basename "$f")"
+    [ -e "$DATA/$name" ] && { echo "STOP: $name exists in both places; resolve by hand"; exit 1; }
+    mv -n -- "$f" "$DATA/"
+    [ -e "$DATA/$name" ] && [ ! -e "$f" ] || { echo "STOP: moving $name failed"; exit 1; }
+  done
+  [ -e "$DATA/price-checker.db" ] || { echo "STOP: no price-checker.db in $DATA"; exit 1; }
+  ls -la "$DATA"
+  systemctl start price-checker
+  echo "OK: original files back in place; app started"
+)
 ```
 
 #### Roll back after a completed restore
 
-Use this only after step 4 installed the restored file, to return to the database as it was before the restore. Check that `$ROLLBACK` holds the old `price-checker.db` (plus any `-wal`/`-shm`) before deleting anything. In a new shell, find it with `ls -d /opt/pricechecker/data/pre-restore-*`.
+Use this only after step 4 installed the restored file, to return to the database as it was before the restore. In a new shell, find the rollback directory with `ls -d /opt/pricechecker/data/pre-restore-*`. The block sets the restored files aside (never deletes them), moves every original back, and starts the app only if all of that succeeded. On any failure it stops with the app stopped, so SQLite never opens a database beside the wrong `-wal`.
 
 ```bash
 DATA=/opt/pricechecker/data                        # set both explicitly: a new shell has neither
 ROLLBACK=/opt/pricechecker/data/pre-restore-...   # from: ls -d /opt/pricechecker/data/pre-restore-*
-systemctl stop price-checker
-ls -la "${ROLLBACK:?}"                     # the pre-restore price-checker.db (+ -wal/-shm)
-test -e "${ROLLBACK:?}/price-checker.db" || { echo "STOP: no pre-restore database in $ROLLBACK"; exit 1; }
-# Only the restored file and its own -wal/-shm are in $DATA now; set them aside rather than delete.
-mkdir -p "${ROLLBACK:?}/restored" && mv -- "${DATA:?}"/price-checker.db* "${ROLLBACK:?}/restored/"
-mv -- "${ROLLBACK:?}"/price-checker.db* "${DATA:?}/"
-chown pricechecker:pricechecker "${DATA:?}"/price-checker.db*
-systemctl start price-checker
+(
+  set -euo pipefail
+  : "${DATA:?}" "${ROLLBACK:?}"
+  systemctl stop price-checker
+  systemctl is-active --quiet price-checker && { echo "STOP: the app did not stop"; exit 1; }
+  [ -e "$ROLLBACK/price-checker.db" ] || { echo "STOP: no pre-restore database in $ROLLBACK"; exit 1; }
+  shopt -s nullglob
+  # 1. Set the restored file and its own -wal/-shm aside; $DATA must end up empty of them.
+  mkdir -p "$ROLLBACK/restored"
+  for f in "$DATA"/price-checker.db*; do mv -- "$f" "$ROLLBACK/restored/"; done
+  leftover=("$DATA"/price-checker.db*)
+  [ ${#leftover[@]} -eq 0 ] || { echo "STOP: could not clear $DATA: ${leftover[*]}"; exit 1; }
+  # 2. Move every original back and check each one arrived.
+  for f in "$ROLLBACK"/price-checker.db*; do
+    name="$(basename "$f")"
+    mv -n -- "$f" "$DATA/"
+    [ -e "$DATA/$name" ] && [ ! -e "$f" ] || { echo "STOP: moving $name back failed"; exit 1; }
+  done
+  chown pricechecker:pricechecker "$DATA"/price-checker.db*
+  ls -la "$DATA"
+  systemctl start price-checker
+  echo "OK: rolled back; app started"
+)
 curl -s http://127.0.0.1:3100/api/health
 ```
