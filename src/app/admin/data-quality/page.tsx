@@ -265,7 +265,9 @@ export default async function DataQualityPage({
               Syncs where a UPC belonged to a different NetSuite item (reassigned, merged, or skipped
               as stale), grouped by UPC. A UPC that keeps flipping between ids is shared in NetSuite
               and needs fixing there. Built from the activity log, which keeps these rows{" "}
-              {retention.successDays} days.
+              {retention.successDays} days. Batch syncs and CSV imports are included, but each request
+              records only its first 25 (sync) or 100 (CSV) conflicts, so a large batch may show only
+              some of them.
             </p>
           </div>
           <form method="get" action="/admin/data-quality#barcode-conflicts" className="grid gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-4">

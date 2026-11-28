@@ -7,7 +7,7 @@
 | `/admin` | Sync health: 24h ok/error counts, error rate, last successful sync, product total, new products (7d), 14-day daily charts. |
 | `/admin/activity` | Activity/audit log. Filters: level, route, status (`400` or `4xx`), UTC date range, free text (message, item id, SKU, barcode, request id). "Show" expands metadata, `detail_json`, and the stored payload. "Export CSV" downloads the filtered set (max 100,000 rows). |
 | `/admin/sync-errors` | Rejected `/api/sync/products` calls grouped by NetSuite internal id (Celigo's traceKey): count, first/last seen, latest reason, NetSuite link, and whether the item is now in the catalog. |
-| `/admin/data-quality` | Barcode conflicts grouped by UPC, products priced $0 or less, products not seen in N days (`?days=`, default 30), the latest NetSuite compare summary, and recent price changes (`?history=<id or barcode>`). |
+| `/admin/data-quality` | Barcode conflicts grouped by UPC (single-record sync outcomes, plus the `barcodeConflicts` list on batch syncs and CSV imports; each batch request records only its first 25 (sync) or 100 (CSV) conflicts), products priced $0 or less, products not seen in N days (`?days=`, default 30), the latest NetSuite compare summary, and recent price changes (`?history=<id or barcode>`). |
 | `/admin/data-quality/compare` | NetSuite compare report: upload a full item export and compare it with the catalog. Dry run. |
 | `/admin/settings` | Retention settings, row count, last prune, "Prune now". |
 | `GET /api/admin/activity/export` | CSV export; same query parameters as `/admin/activity`. Returns 401 without a session. |

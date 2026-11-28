@@ -27,9 +27,14 @@ export type BarcodeConflictGroup = {
 };
 
 /**
- * Activity rows with outcome barcode_reassigned / merged / skipped_stale, grouped by
- * barcode. The WHERE clause repeats idx_api_activity_barcode_conflicts' predicate
- * exactly so SQLite uses that small partial index.
+ * Barcode conflicts in the window, grouped by barcode, from two sources:
+ * - single-record sync rows with outcome barcode_reassigned / merged / skipped_stale.
+ *   That WHERE clause repeats idx_api_activity_barcode_conflicts' predicate exactly
+ *   so SQLite uses that small partial index;
+ * - the `barcodeConflicts` list in the detail of successful batch syncs and CSV
+ *   imports, expanded with json_each. These rows are found through
+ *   idx_api_activity_route_level_created and the same time bound. Each batch row
+ *   stores only the first few conflicts (25 per sync call, 100 per CSV import).
  */
 export function listBarcodeConflicts(options: {
   sinceIso: string;
@@ -44,12 +49,31 @@ export function listBarcodeConflicts(options: {
     offset: Math.max(0, Math.floor(options.offset)),
   };
   const base = `
-    WITH c AS (
+    WITH single AS (
       SELECT barcode, item_id, outcome, created_at,
         CASE WHEN json_valid(detail_json) THEN json_extract(detail_json, '$.displacedId') END AS displaced
       FROM api_activity
       WHERE outcome IN ('barcode_reassigned', 'merged', 'skipped_stale')
         AND created_at >= @since AND barcode IS NOT NULL
+    ),
+    batch AS (
+      SELECT CAST(json_extract(j.value, '$.barcode') AS TEXT) AS barcode,
+        CAST(json_extract(j.value, '$.id') AS TEXT) AS item_id,
+        json_extract(j.value, '$.outcome') AS outcome,
+        a.created_at,
+        CAST(json_extract(j.value, '$.displacedId') AS TEXT) AS displaced
+      FROM api_activity a,
+        -- Invalid JSON becomes '{}' so json_each yields nothing instead of failing.
+        json_each(CASE WHEN json_valid(a.detail_json) THEN a.detail_json ELSE '{}' END, '$.barcodeConflicts') j
+      WHERE a.route IN ('/api/sync/products', '/api/admin/upload-csv') AND a.level = 'success'
+        AND a.created_at >= @since
+        AND a.detail_json LIKE '%"barcodeConflicts"%'
+    ),
+    c AS (
+      SELECT * FROM single
+      UNION ALL
+      SELECT * FROM batch
+      WHERE barcode IS NOT NULL AND outcome IN ('barcode_reassigned', 'merged', 'skipped_stale')
     ),
     grouped AS (
       SELECT barcode, COUNT(*) AS cnt, MIN(created_at) AS first_seen, MAX(created_at) AS last_seen,
