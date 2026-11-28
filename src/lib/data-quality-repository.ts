@@ -1,0 +1,260 @@
+/**
+ * Read-only queries behind /admin/data-quality. Every list is capped or paginated.
+ */
+import db from "@/lib/db";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function clampLimit(limit: number, max = 200): number {
+  return Math.max(1, Math.min(Math.floor(limit) || 1, max));
+}
+
+// --- Barcode conflicts (from the activity log) ---------------------------------
+
+export type BarcodeConflictGroup = {
+  barcode: string;
+  count: number;
+  firstSeen: string;
+  lastSeen: string;
+  /** Incoming item ids and displaced item ids seen for this barcode. */
+  itemIds: string[];
+  reassigned: number;
+  merged: number;
+  skippedStale: number;
+  /** Item that holds the barcode in the catalog now (null when none does). */
+  holderId: string | null;
+  holderName: string | null;
+};
+
+/**
+ * Activity rows with outcome barcode_reassigned / merged / skipped_stale, grouped by
+ * barcode. The WHERE clause repeats idx_api_activity_barcode_conflicts' predicate
+ * exactly so SQLite uses that small partial index.
+ */
+export function listBarcodeConflicts(options: {
+  sinceIso: string;
+  q?: string | null;
+  limit: number;
+  offset: number;
+}): { groups: BarcodeConflictGroup[]; total: number } {
+  const params = {
+    since: options.sinceIso,
+    q: options.q?.trim() || null,
+    limit: clampLimit(options.limit),
+    offset: Math.max(0, Math.floor(options.offset)),
+  };
+  const base = `
+    WITH c AS (
+      SELECT barcode, item_id, outcome, created_at,
+        CASE WHEN json_valid(detail_json) THEN json_extract(detail_json, '$.displacedId') END AS displaced
+      FROM api_activity
+      WHERE outcome IN ('barcode_reassigned', 'merged', 'skipped_stale')
+        AND created_at >= @since AND barcode IS NOT NULL
+    ),
+    grouped AS (
+      SELECT barcode, COUNT(*) AS cnt, MIN(created_at) AS first_seen, MAX(created_at) AS last_seen,
+        group_concat(DISTINCT item_id) AS ids, group_concat(DISTINCT displaced) AS displaced_ids,
+        SUM(outcome = 'barcode_reassigned') AS reassigned,
+        SUM(outcome = 'merged') AS merged,
+        SUM(outcome = 'skipped_stale') AS skipped_stale
+      FROM c
+      WHERE @q IS NULL OR barcode = @q OR item_id = @q OR displaced = @q
+      GROUP BY barcode
+    )`;
+  const total = (db.prepare(`${base} SELECT COUNT(*) AS n FROM grouped`).get(params) as { n: number }).n;
+  const rows = db
+    .prepare(
+      `${base}
+      SELECT g.*, p.id AS holder_id, p.name AS holder_name
+      FROM grouped g LEFT JOIN products p ON p.barcode = g.barcode
+      ORDER BY g.last_seen DESC, g.barcode
+      LIMIT @limit OFFSET @offset`,
+    )
+    .all(params) as {
+    barcode: string;
+    cnt: number;
+    first_seen: string;
+    last_seen: string;
+    ids: string | null;
+    displaced_ids: string | null;
+    reassigned: number;
+    merged: number;
+    skipped_stale: number;
+    holder_id: string | null;
+    holder_name: string | null;
+  }[];
+
+  return {
+    total,
+    groups: rows.map((r) => {
+      const ids = new Set(
+        [r.ids, r.displaced_ids]
+          .filter((v): v is string => Boolean(v))
+          .flatMap((v) => v.split(","))
+          .map((v) => v.trim())
+          .filter(Boolean),
+      );
+      return {
+        barcode: r.barcode,
+        count: r.cnt,
+        firstSeen: r.first_seen,
+        lastSeen: r.last_seen,
+        itemIds: [...ids].sort((a, b) => a.localeCompare(b, "en", { numeric: true })),
+        reassigned: r.reassigned,
+        merged: r.merged,
+        skippedStale: r.skipped_stale,
+        holderId: r.holder_id,
+        holderName: r.holder_name,
+      };
+    }),
+  };
+}
+
+// --- Product lists -------------------------------------------------------------
+
+export type QualityProduct = {
+  id: string;
+  barcode: string;
+  sku: string;
+  name: string;
+  price: number;
+  wholesalePrice: number | null;
+  lastSeenAt: number | null;
+  updatedAt: string;
+};
+
+type QualityRow = {
+  id: string;
+  barcode: string;
+  sku: string;
+  name: string;
+  price: number;
+  wholesale_price: number | null;
+  last_seen_at: number | null;
+  updated_at: string;
+};
+
+const QUALITY_COLUMNS = "id, barcode, sku, name, price, wholesale_price, last_seen_at, updated_at";
+
+function toQualityProduct(r: QualityRow): QualityProduct {
+  return {
+    id: r.id,
+    barcode: r.barcode,
+    sku: r.sku,
+    name: r.name,
+    price: Number(r.price),
+    wholesalePrice: r.wholesale_price != null ? Number(r.wholesale_price) : null,
+    lastSeenAt: r.last_seen_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+/** Products priced at or below zero (explicit $0 items and bad data). */
+export function listNonPositivePriceProducts(limit: number): { rows: QualityProduct[]; total: number } {
+  const total = (
+    db.prepare(`SELECT COUNT(*) AS n FROM products WHERE price <= 0`).get() as { n: number }
+  ).n;
+  const rows = db
+    .prepare(
+      `SELECT ${QUALITY_COLUMNS} FROM products WHERE price <= 0
+       ORDER BY name COLLATE NOCASE, id LIMIT ?`,
+    )
+    .all(clampLimit(limit)) as QualityRow[];
+  return { rows: rows.map(toQualityProduct), total };
+}
+
+/** Products no sync or CSV import has written in the last `days` days (oldest first). */
+export function listProductsNotSeenSince(
+  days: number,
+  limit: number,
+): { rows: QualityProduct[]; total: number; cutoffMs: number } {
+  const cutoffMs = Date.now() - days * DAY_MS;
+  const total = (
+    db.prepare(`SELECT COUNT(*) AS n FROM products WHERE last_seen_at < ?`).get(cutoffMs) as { n: number }
+  ).n;
+  const rows = db
+    .prepare(
+      `SELECT ${QUALITY_COLUMNS} FROM products WHERE last_seen_at < ?
+       ORDER BY last_seen_at ASC, id LIMIT ?`,
+    )
+    .all(cutoffMs, clampLimit(limit)) as QualityRow[];
+  return { rows: rows.map(toQualityProduct), total, cutoffMs };
+}
+
+// --- Price history ---------------------------------------------------------------
+
+export type PriceChange = {
+  id: number;
+  productId: string;
+  barcode: string;
+  name: string | null;
+  oldPrice: number | null;
+  newPrice: number | null;
+  oldWholesale: number | null;
+  newWholesale: number | null;
+  source: "sync" | "csv";
+  changedAt: number;
+};
+
+/** Newest first; `q` filters by exact NetSuite id or barcode. */
+export function listPriceHistory(options: {
+  q?: string | null;
+  limit: number;
+  offset: number;
+}): { rows: PriceChange[]; total: number } {
+  const q = options.q?.trim() || null;
+  const where = q ? `WHERE h.product_id = @q OR h.barcode = @q` : "";
+  const params = {
+    q,
+    limit: clampLimit(options.limit),
+    offset: Math.max(0, Math.floor(options.offset)),
+  };
+  const total = (
+    db.prepare(`SELECT COUNT(*) AS n FROM product_price_history h ${where}`).get(params) as { n: number }
+  ).n;
+  const rows = db
+    .prepare(
+      `SELECT h.id, h.product_id, h.barcode, h.old_price, h.new_price, h.old_wholesale,
+         h.new_wholesale, h.source, h.changed_at, p.name
+       FROM product_price_history h
+       LEFT JOIN products p ON p.id = h.product_id
+       ${where}
+       ORDER BY h.changed_at DESC, h.id DESC
+       LIMIT @limit OFFSET @offset`,
+    )
+    .all(params) as {
+    id: number;
+    product_id: string;
+    barcode: string;
+    old_price: number | null;
+    new_price: number | null;
+    old_wholesale: number | null;
+    new_wholesale: number | null;
+    source: "sync" | "csv";
+    changed_at: number;
+    name: string | null;
+  }[];
+  return {
+    total,
+    rows: rows.map((r) => ({
+      id: r.id,
+      productId: r.product_id,
+      barcode: r.barcode,
+      name: r.name,
+      oldPrice: r.old_price,
+      newPrice: r.new_price,
+      oldWholesale: r.old_wholesale,
+      newWholesale: r.new_wholesale,
+      source: r.source,
+      changedAt: r.changed_at,
+    })),
+  };
+}
+
+export function countPriceChangesSince(days: number): number {
+  return (
+    db
+      .prepare(`SELECT COUNT(*) AS n FROM product_price_history WHERE changed_at >= ?`)
+      .get(Date.now() - days * DAY_MS) as { n: number }
+  ).n;
+}

@@ -16,6 +16,7 @@ const NAV_LINKS = [
   { href: "/admin/products", label: "Products" },
   { href: "/admin/activity", label: "Activity log" },
   { href: "/admin/sync-errors", label: "Sync errors" },
+  { href: "/admin/data-quality", label: "Data quality" },
   { href: "/admin/upload", label: "CSV import" },
   { href: "/admin/users", label: "Users" },
   { href: "/admin/settings", label: "Settings" },
@@ -37,7 +38,7 @@ export function AdminHeader() {
 
   return (
     <header className="sticky top-0 z-40 border-b border-slate-800 bg-slate-900 text-white shadow">
-      <div className="mx-auto flex h-14 max-w-7xl items-center gap-6 px-4 sm:px-6">
+      <div className="mx-auto flex h-14 max-w-7xl items-center gap-4 px-4 sm:px-6">
         <Link href="/admin" className="flex shrink-0 items-center gap-2 font-bold tracking-tight">
           <span
             aria-hidden
@@ -50,7 +51,7 @@ export function AdminHeader() {
           </span>
         </Link>
 
-        <nav aria-label="Admin" className="hidden flex-1 items-center gap-1 md:flex">
+        <nav aria-label="Admin" className="hidden flex-1 items-center gap-1 xl:flex">
           {NAV_LINKS.map((link) => {
             const active = isActive(pathname, link.href);
             return (
@@ -58,7 +59,7 @@ export function AdminHeader() {
                 key={link.href}
                 href={link.href}
                 aria-current={active ? "page" : undefined}
-                className={`rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
+                className={`whitespace-nowrap rounded-md px-2.5 py-1.5 text-sm font-medium transition-colors ${
                   active
                     ? "bg-slate-700 text-white"
                     : "text-slate-300 hover:bg-slate-800 hover:text-white"
@@ -70,8 +71,8 @@ export function AdminHeader() {
           })}
         </nav>
 
-        <div className="ml-auto hidden items-center gap-2 md:flex">
-          <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">Scan</span>
+        <div className="ml-auto hidden items-center gap-2 xl:flex">
+          <span className="hidden text-xs font-semibold uppercase tracking-wide text-slate-500 2xl:inline">Scan</span>
           {SCAN_LINKS.map((link) => (
             <a
               key={link.href}
@@ -79,7 +80,7 @@ export function AdminHeader() {
               target="_blank"
               rel="noreferrer"
               title={link.title}
-              className="rounded-md px-3 py-1.5 text-sm font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
+              className="whitespace-nowrap rounded-md px-2.5 py-1.5 text-sm font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
             >
               {link.label} ↗
             </a>
@@ -87,7 +88,7 @@ export function AdminHeader() {
           <form action={logoutAction}>
             <button
               type="submit"
-              className="rounded-md border border-slate-600 px-3 py-1.5 text-sm font-medium text-slate-200 hover:bg-slate-800 hover:text-white"
+              className="whitespace-nowrap rounded-md border border-slate-600 px-3 py-1.5 text-sm font-medium text-slate-200 hover:bg-slate-800 hover:text-white"
             >
               Sign out
             </button>
@@ -96,7 +97,7 @@ export function AdminHeader() {
 
         <button
           type="button"
-          className="ml-auto rounded-md p-2 text-slate-300 hover:bg-slate-800 hover:text-white md:hidden"
+          className="ml-auto rounded-md p-2 text-slate-300 hover:bg-slate-800 hover:text-white xl:hidden"
           aria-expanded={open}
           aria-controls="admin-mobile-nav"
           aria-label={open ? "Close menu" : "Open menu"}
@@ -113,7 +114,7 @@ export function AdminHeader() {
       </div>
 
       {open ? (
-        <nav id="admin-mobile-nav" aria-label="Admin" className="border-t border-slate-800 px-4 pb-3 md:hidden">
+        <nav id="admin-mobile-nav" aria-label="Admin" className="border-t border-slate-800 px-4 pb-3 xl:hidden">
           <ul className="space-y-1 pt-2">
             {NAV_LINKS.map((link) => {
               const active = isActive(pathname, link.href);
