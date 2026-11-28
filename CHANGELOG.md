@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 - 2026-11-28
 
 ### Added
+- Shared admin navigation bar (sticky header, active-page highlighting, mobile menu) with quick links to both scan pages: the kiosk (`/`) and employee lookup (`/lookup`).
 - Admin dashboard with sync health tiles (24h ok/error, error rate, last successful sync, products, new products in 7 days) and daily ok/error charts.
 - Activity log filters (level, route, status, date range, free text), server-side pagination, expandable detail with the stored request payload, and CSV export.
 - Sync errors view: rejected NetSuite items grouped by internal id with count, first/last seen, latest reason, NetSuite link, and catalog status.
@@ -10,13 +11,26 @@
 - Audit rows for admin logins (including failures), logout, kiosk settings changes, logo and CSV uploads, retention changes, and exports.
 - Sync and CSV upload responses include `createdCount` / `updatedCount`; products record a first-seen time.
 - Activity log retention (default 30 days success, 180 days errors) configurable in Settings or via env, with batched background pruning and a daily rollup table.
+- Optional `NETSUITE_ACCOUNT_ID` setting turns NetSuite item ids in the admin views into links.
 
 ### Changed
 - `/api/sync/products` returns 400 instead of 500 for a JSON `null`/non-object body.
 - nginx example forwards `X-Request-ID` for log correlation.
 
+### Fixed
+- Single-record syncs with no Display Name fall back to Item Name / SKU instead of being rejected.
+- Rejected single-record syncs report which required field (id, UPC, name) was missing instead of a generic "expected payload" error.
+
 ### Notes
-- First start on an existing database runs a one-time migration (new columns, three indexes, daily rollup backfill). See docs/admin-observability.md.
+- First start on an existing database runs a one-time migration (new columns, three indexes, daily rollup backfill). Back up the database first; see docs/admin-observability.md.
+- Existing activity rows older than the retention window are pruned gradually after upgrade. Run `VACUUM` manually afterwards to reclaim disk space.
+- Celigo/NetSuite tip: the sync only sees what the source saved search returns. Filtering that search to items with a UPC avoids recurring "missing UPC" rejections.
+- Previous release: `v1.0.0`
+
+## 1.0.1 - 2026-04-22
+
+### Fixed
+- Kiosk screensaver logo no longer shows a stale cached image after an admin re-uploads it.
 
 ## 1.0.0 - 2026-04-18
 
