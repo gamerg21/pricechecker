@@ -509,7 +509,7 @@ let pruneScheduled = false;
 /**
  * Rows with an admin actor (sign-ins, user changes, settings, imports) are an audit
  * trail: they are kept at least this long regardless of the retention settings.
- * Failed/throttled sign-ins are excluded: their actor is whatever username the
+ * Failed/throttled/rejected sign-ins are excluded: their actor is whatever username the
  * client typed, so they follow the normal error retention instead.
  */
 export const ADMIN_AUDIT_MIN_RETENTION_DAYS = 365;
@@ -518,7 +518,7 @@ const deleteNonErrorBatchStmt = db.prepare(`
   DELETE FROM api_activity WHERE rowid IN (
     SELECT rowid FROM api_activity
     WHERE created_at < @cutoff AND level <> 'error'
-      AND (actor IS NULL OR outcome IN ('login_failed', 'login_throttled') OR created_at < @auditCutoff)
+      AND (actor IS NULL OR outcome IN ('login_failed', 'login_throttled', 'login_rejected') OR created_at < @auditCutoff)
     ORDER BY created_at
     LIMIT @limit
   )
@@ -527,7 +527,7 @@ const deleteErrorBatchStmt = db.prepare(`
   DELETE FROM api_activity WHERE rowid IN (
     SELECT rowid FROM api_activity
     WHERE level = 'error' AND created_at < @cutoff
-      AND (actor IS NULL OR outcome IN ('login_failed', 'login_throttled') OR created_at < @auditCutoff)
+      AND (actor IS NULL OR outcome IN ('login_failed', 'login_throttled', 'login_rejected') OR created_at < @auditCutoff)
     LIMIT @limit
   )
 `);

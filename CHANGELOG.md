@@ -12,7 +12,7 @@ Security and data-integrity fixes from a multi-reviewer audit of the admin side.
 - Unknown usernames take as long to reject as wrong passwords, so valid usernames can't be discovered by timing.
 - `/api/sync/products` fails closed: a production server without `SYNC_API_KEY` rejects syncs with `503` instead of accepting unauthenticated writes. Keys are compared in constant time.
 - Screensaver logo uploads accept only PNG, JPEG, or WEBP, checked by file signature; SVG is no longer accepted.
-- Admin audit rows (successful sign-ins, user and settings changes, imports) are kept at least 365 days regardless of the activity retention setting. Failed and throttled sign-ins follow the normal error retention.
+- Admin audit rows (successful sign-ins, user and settings changes, imports) are kept at least 365 days regardless of the activity retention setting. Failed, throttled and rejected sign-ins follow the normal error retention.
 
 ### Fixed
 - A record with a missing, malformed (blank, `N/A`, `1.2.3`, `1e2`) or negative retail price is rejected with reason `missing: price` instead of being stored as $0.00 or a misread amount. An explicit 0 from the source is still accepted. CSV rows with a blank price are now skipped instead of imported at $0.
@@ -23,7 +23,7 @@ Security and data-integrity fixes from a multi-reviewer audit of the admin side.
 ### Notes
 - After upgrading, existing admin sessions end and admins sign in again once. Changing your own password also signs you out.
 - Celigo: an item whose price is removed in NetSuite is rejected (`missing: price`) and keeps its last synced price until fixed at the source.
-- Known limitation: when two items share a UPC and the newer one later loses that UPC upstream (cleared or inactivated), the other item is logged as `skipped_stale` on every sync and the barcode keeps the old item's data. Re-saving the remaining item in NetSuite (newer Last Modified) resolves it; v1.2's compare report and data-quality page surface these cases.
+- Known limitation: when two items share a UPC and the newer one later loses that UPC upstream (cleared or inactivated), the other item is logged as `skipped_stale` on every sync and the barcode keeps the old item's data. Re-saving the remaining item in NetSuite (newer Last Modified) resolves it; v1.2's compare report and data-quality page surface these cases. The same applies when the stored holder came from a record with no Last Modified date (it is stored with its import time).
 - Previous release: `v1.1.0`
 
 ## 1.1.0 - 2026-11-28

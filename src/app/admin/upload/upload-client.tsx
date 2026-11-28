@@ -198,11 +198,11 @@ export function UploadClient() {
                 {state.result.skippedStaleCount ? (
                   <div>
                     <span className="block text-xs font-semibold uppercase tracking-wide text-emerald-600">
-                      Not applied (older)
+                      Not applied (older/undated)
                     </span>
                     <span
                       className="text-xl font-bold text-emerald-900"
-                      title="Rows older than data already stored for a shared barcode; nothing was changed."
+                      title="Rows older (or undated) compared with data already stored for a shared barcode; nothing was changed."
                     >
                       {state.result.skippedStaleCount.toLocaleString()}
                     </span>

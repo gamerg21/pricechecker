@@ -206,17 +206,14 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
         // The barcode belongs to another item. The incoming record wins only when it is
         // at least as new as BOTH stored rows it would overwrite (its own row and the
         // barcode holder). Compare parsed timestamps, not raw US-format strings.
-        // Unparseable timestamps, and records with no source last-modified date,
-        // count as oldest.
-        // A record with no source timestamp can't prove it's newer: never let it
-        // displace another item.
-        const incomingTs =
-          product.updatedAtFromSource === false ? -Infinity : (row.updatedAtTs ?? -Infinity);
+        // Unparseable timestamps count as oldest, and a record with no source
+        // last-modified date can't prove it's newer, so it never displaces another item.
+        const incomingTs = row.updatedAtTs ?? -Infinity;
         const newestStoredTs = Math.max(
           existingByBarcode.updated_at_ts ?? -Infinity,
           existingById.updated_at_ts ?? -Infinity,
         );
-        if (incomingTs < newestStoredTs) {
+        if (product.updatedAtFromSource === false || incomingTs < newestStoredTs) {
           record(product, "skipped_stale", existingByBarcode.id);
           continue;
         }
