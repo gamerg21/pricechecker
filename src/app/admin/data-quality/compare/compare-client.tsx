@@ -166,7 +166,7 @@ export function CompareClient({
                   export&rdquo; list is inflated.
                 </p>
               ) : null}
-              <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
+              <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-7">
                 {report.lists.map((list) => (
                   <a
                     key={list.key}

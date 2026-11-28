@@ -222,7 +222,7 @@ export default async function DataQualityPage({
                 {compare.actor ? ` by ${compare.actor}` : ""} · {compare.exportRows.toLocaleString()} rows,{" "}
                 {compare.exportIds.toLocaleString()} ids vs {compare.localProducts.toLocaleString()} local products
               </p>
-              <dl className="mt-3 grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
+              <dl className="mt-3 grid gap-3 sm:grid-cols-3 lg:grid-cols-7">
                 {(
                   [
                     ["Missing locally", compare.counts.missingLocally],
@@ -230,7 +230,8 @@ export default async function DataQualityPage({
                     ["Price differences", compare.counts.priceDiffs],
                     ["UPC mismatches", compare.counts.barcodeMismatches],
                     ["Shared UPCs", compare.counts.sharedUpcs],
-                    ["No UPC / price", compare.counts.missingData],
+                    ["Placeholder UPCs", compare.counts.placeholderUpcs ?? 0],
+                    ["Missing data / duplicate ids", compare.counts.missingData],
                   ] as const
                 ).map(([label, n]) => (
                   <div key={label}>

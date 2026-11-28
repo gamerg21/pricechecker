@@ -13,6 +13,14 @@ export const dynamic = "force-dynamic";
 
 const ROUTE = "/api/admin/compare-csv";
 
+/** Room for the multipart boundary and part headers around the file itself. */
+const MULTIPART_OVERHEAD_BYTES = 64 * 1024;
+
+// One compare at a time per server process: each one holds the whole export and the
+// catalog in memory and blocks the event loop while it runs. globalThis so dev-mode
+// module reloads share the flag.
+const busyFlag = globalThis as typeof globalThis & { __netsuiteCompareRunning?: boolean };
+
 function logCompare(
   ctx: AdminContext,
   status: number,
@@ -31,6 +39,17 @@ function logCompare(
   });
 }
 
+function tooLarge(ctx: AdminContext, fileSize: number, fileName?: string) {
+  logCompare(ctx, 413, "error", "NetSuite compare rejected: file too large", {
+    ...(fileName ? { fileName } : {}),
+    fileSize,
+  });
+  return NextResponse.json(
+    { error: `File too large (max ${MAX_CSV_UPLOAD_BYTES / 1024 / 1024} MB)` },
+    { status: 413 },
+  );
+}
+
 /**
  * Dry-run compare of a full NetSuite export (CSV) against the local catalog.
  * Writes no products; stores only the latest summary (app_settings) and an audit row.
@@ -39,6 +58,29 @@ export async function POST(request: Request) {
   const denied = await adminApiGuard();
   if (denied) return denied;
   const ctx = await getAdminContext(request);
+
+  // Refuse an oversized upload from its Content-Length, before buffering the body.
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > MAX_CSV_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES) {
+    return tooLarge(ctx, declared);
+  }
+
+  if (busyFlag.__netsuiteCompareRunning) {
+    logCompare(ctx, 429, "error", "NetSuite compare rejected: another compare is running");
+    return NextResponse.json(
+      { error: "Another NetSuite compare is already running. Try again when it has finished." },
+      { status: 429, headers: { "Retry-After": "10" } },
+    );
+  }
+  busyFlag.__netsuiteCompareRunning = true;
+  try {
+    return await runCompare(request, ctx);
+  } finally {
+    busyFlag.__netsuiteCompareRunning = false;
+  }
+}
+
+async function runCompare(request: Request, ctx: AdminContext) {
   const started = Date.now();
 
   let formData: FormData;
@@ -57,14 +99,7 @@ export async function POST(request: Request) {
   const fileName = file.name.slice(0, 200);
 
   if (file.size > MAX_CSV_UPLOAD_BYTES) {
-    logCompare(ctx, 400, "error", "NetSuite compare rejected: file too large", {
-      fileName,
-      fileSize: file.size,
-    });
-    return NextResponse.json(
-      { error: `File too large (max ${MAX_CSV_UPLOAD_BYTES / 1024 / 1024} MB)` },
-      { status: 400 },
-    );
+    return tooLarge(ctx, file.size, fileName);
   }
 
   let table: string[][];

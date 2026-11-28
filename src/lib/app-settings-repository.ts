@@ -173,6 +173,8 @@ export type CompareSummary = {
     priceDiffs: number;
     barcodeMismatches: number;
     sharedUpcs: number;
+    /** Ids with a placeholder UPC ("0", "NO UPC") in the export or locally. Missing in pre-1.2 summaries. */
+    placeholderUpcs?: number;
     missingData: number;
   };
 };

@@ -5,6 +5,9 @@
  *
  * Keyed by NetSuite internal id, with the UPC as secondary key. UPCs are kept as
  * strings throughout, so leading zeros are preserved.
+ *
+ * Shared-UPC and duplicate-id diagnostics use every raw export row. The per-id
+ * comparison uses the row the importer would keep (normalizeImportBatch).
  */
 import db from "@/lib/db";
 import type { CompareSummary } from "@/lib/app-settings-repository";
@@ -15,7 +18,7 @@ import {
   extractCeligoIdentifiers,
 } from "@/lib/celigo-mapper";
 import type { ProductRecord } from "@/lib/mock-products";
-import { isPlaceholderBarcode } from "@/lib/product-import-normalizer";
+import { isPlaceholderBarcode, normalizeImportBatch } from "@/lib/product-import-normalizer";
 
 /** Hard cap per list in the response; the UI shows the first 200 and downloads the rest. */
 const LIST_ROW_CAP = 50_000;
@@ -62,9 +65,18 @@ type ExportEntry = {
   product: ProductRecord | null;
   /** Why the row can't be imported as-is (empty when importable). */
   missing: string[];
+  /** Set when the importer would drop this id because another id keeps its UPC. */
+  droppedFor?: string;
 };
 
-const byId = (a: string, b: string) => a.localeCompare(b, "en", { numeric: true });
+// One collator for every sort: much cheaper than localeCompare per comparison.
+const collator = new Intl.Collator("en", { numeric: true });
+const byId = (a: string, b: string) => collator.compare(a, b);
+
+/** "0", "NO UPC" and the like: imported as-is, but never a scannable barcode. */
+function isPlaceholderUpc(upc: string): boolean {
+  return upc.length > 0 && isPlaceholderBarcode(upc);
+}
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
@@ -97,9 +109,8 @@ export function buildCompareReport(table: string[][]): CompareReport {
   const exportRows = table.length - 1;
 
   // --- Export side -----------------------------------------------------------
-  const entries = new Map<string, ExportEntry>();
+  const rowsById = new Map<string, ExportEntry[]>();
   const noIdRows: ExportEntry[] = [];
-  let duplicateIdRows = 0;
   let exportZeroPriceRows = 0;
 
   for (let r = 1; r < table.length; r++) {
@@ -113,7 +124,6 @@ export function buildCompareReport(table: string[][]): CompareReport {
       }
     }
     const barcode = ids.barcode ?? "";
-    if (barcode && isPlaceholderBarcode(barcode)) missing.push(`placeholder UPC "${barcode}"`);
     if (product && product.price <= 0) exportZeroPriceRows += 1;
 
     const entry: ExportEntry = {
@@ -129,13 +139,50 @@ export function buildCompareReport(table: string[][]): CompareReport {
       noIdRows.push(entry);
       continue;
     }
-    const prior = entries.get(entry.id);
-    if (prior) {
-      duplicateIdRows += 1;
-      // Keep an importable row over an unimportable one; otherwise the later row wins.
-      if (prior.missing.length === 0 && entry.missing.length > 0) continue;
+    const rows = rowsById.get(entry.id);
+    if (rows) rows.push(entry);
+    else rowsById.set(entry.id, [entry]);
+  }
+  let duplicateIdRows = 0;
+  for (const rows of rowsById.values()) duplicateIdRows += rows.length - 1;
+
+  // (e) UPC -> distinct ids, from every raw row (before any de-dup).
+  const idsByUpc = new Map<string, Set<string>>();
+  for (const rows of rowsById.values()) {
+    for (const e of rows) {
+      if (!e.barcode || isPlaceholderBarcode(e.barcode)) continue;
+      const set = idsByUpc.get(e.barcode);
+      if (set) set.add(e.id);
+      else idsByUpc.set(e.barcode, new Set([e.id]));
     }
-    entries.set(entry.id, entry);
+  }
+
+  // The row per id that the importer would keep: same precedence (normalizeImportBatch).
+  const entryByProduct = new Map<ProductRecord, ExportEntry>();
+  for (const rows of rowsById.values()) {
+    for (const e of rows) if (e.product) entryByProduct.set(e.product, e);
+  }
+  const kept = normalizeImportBatch([...entryByProduct.keys()]);
+  const entries = new Map<string, ExportEntry>();
+  const keptIdByUpc = new Map<string, string>();
+  for (const p of kept) {
+    entries.set(p.id, entryByProduct.get(p)!);
+    if (!isPlaceholderBarcode(p.barcode)) keptIdByUpc.set(p.barcode, p.id);
+  }
+  for (const [id, rows] of rowsById) {
+    if (entries.has(id)) continue;
+    const importable = rows.filter((e) => e.product);
+    if (importable.length === 0) {
+      // Nothing importable: the later row stands for the id.
+      entries.set(id, rows[rows.length - 1]);
+      continue;
+    }
+    // The importer drops this id: another id in the export keeps its UPC. Compare
+    // with this id's own preferred row.
+    const [own] = normalizeImportBatch(importable.map((e) => e.product!));
+    const entry = (own && entryByProduct.get(own)) || importable[importable.length - 1];
+    entry.droppedFor = keptIdByUpc.get(entry.barcode);
+    entries.set(id, entry);
   }
 
   // --- Local side --------------------------------------------------------------
@@ -152,19 +199,30 @@ export function buildCompareReport(table: string[][]): CompareReport {
   // (c) price differences, (d) barcode mismatches
   const priceDiffs: Record<string, CompareCell>[] = [];
   const barcodeMismatches: Record<string, CompareCell>[] = [];
-  // (e) UPC -> ids within the export
-  const idsByUpc = new Map<string, string[]>();
+  // Placeholder UPCs on either side ("0", "NO UPC"): their own category, never mismatches.
+  const placeholderUpcs: Record<string, CompareCell>[] = [];
 
   for (const e of entries.values()) {
-    if (e.barcode && !isPlaceholderBarcode(e.barcode)) {
-      const list = idsByUpc.get(e.barcode);
-      if (list) list.push(e.id);
-      else idsByUpc.set(e.barcode, [e.id]);
+    const local = localById.get(e.id);
+    const exportPlaceholder = isPlaceholderUpc(e.barcode);
+    const localPlaceholder = local ? isPlaceholderUpc(local.barcode) : false;
+    if (exportPlaceholder || localPlaceholder) {
+      placeholderUpcs.push({
+        id: e.id,
+        export_barcode: e.barcode || null,
+        local_barcode: local?.barcode ?? null,
+        sku: e.sku || null,
+        name: e.name || null,
+        price: e.product?.price ?? null,
+        note: exportPlaceholder
+          ? "export UPC is a placeholder: imported as-is, but a scan can't find it"
+          : "local UPC is a placeholder; the export has a real UPC",
+        in_catalog: local ? "yes" : "no",
+      });
     }
 
-    const local = localById.get(e.id);
     if (!local) {
-      const holder = e.barcode ? localIdByBarcode.get(e.barcode) : undefined;
+      const holder = e.barcode && !exportPlaceholder ? localIdByBarcode.get(e.barcode) : undefined;
       missingLocally.push({
         id: e.id,
         barcode: e.barcode || null,
@@ -173,7 +231,9 @@ export function buildCompareReport(table: string[][]): CompareReport {
         price: e.product?.price ?? null,
         importable: e.missing.length === 0 ? "yes" : "no",
         problem: [
-          ...e.missing.map((m) => (m.startsWith("placeholder") ? m : `missing ${m}`)),
+          ...e.missing.map((m) => `missing ${m}`),
+          ...(exportPlaceholder ? [`placeholder UPC "${e.barcode}"`] : []),
+          ...(e.droppedFor ? [`UPC is shared in the export; the importer keeps item ${e.droppedFor}`] : []),
           ...(holder ? [`UPC is on item ${holder} locally`] : []),
         ].join("; ") || null,
         row: e.rowNum,
@@ -204,7 +264,7 @@ export function buildCompareReport(table: string[][]): CompareReport {
       }
     }
 
-    if (e.barcode && e.barcode !== local.barcode) {
+    if (e.barcode && e.barcode !== local.barcode && !exportPlaceholder && !localPlaceholder) {
       const holder = localIdByBarcode.get(e.barcode);
       const notes: string[] = [];
       if (stripLeadingZeros(e.barcode) === stripLeadingZeros(local.barcode)) {
@@ -238,9 +298,9 @@ export function buildCompareReport(table: string[][]): CompareReport {
 
   // (e) shared UPCs
   const sharedUpcs: Record<string, CompareCell>[] = [];
-  for (const [upc, ids] of idsByUpc) {
-    if (ids.length < 2) continue;
-    ids.sort(byId);
+  for (const [upc, idSet] of idsByUpc) {
+    if (idSet.size < 2) continue;
+    const ids = [...idSet].sort(byId);
     sharedUpcs.push({
       barcode: upc,
       id_count: ids.length,
@@ -248,21 +308,36 @@ export function buildCompareReport(table: string[][]): CompareReport {
       local_holder: localIdByBarcode.get(upc) ?? null,
     });
   }
-  sharedUpcs.sort((a, b) => Number(b.id_count) - Number(a.id_count) || String(a.barcode).localeCompare(String(b.barcode)));
+  sharedUpcs.sort((a, b) => Number(b.id_count) - Number(a.id_count) || byId(String(a.barcode), String(b.barcode)));
 
-  // (f) rows with no UPC / price / id (or otherwise not importable)
-  const missingData: Record<string, CompareCell>[] = [...entries.values(), ...noIdRows]
-    .filter((e) => e.missing.length > 0 || !e.id)
-    .sort((a, b) => a.rowNum - b.rowNum)
-    .map((e) => ({
+  // (f) rows with no UPC / price / id (or otherwise not importable), plus the rows
+  // that lose to another row with the same id.
+  type Diagnostic = { e: ExportEntry; notes: string[] };
+  const diagnostics: Diagnostic[] = [];
+  for (const e of noIdRows) diagnostics.push({ e, notes: [...e.missing] });
+  for (const [id, rows] of rowsById) {
+    const used = entries.get(id)!;
+    for (const e of rows) {
+      if (e === used) {
+        if (e.missing.length > 0) diagnostics.push({ e, notes: [...e.missing] });
+      } else {
+        diagnostics.push({ e, notes: [`duplicate id (row ${used.rowNum} is used)`, ...e.missing] });
+      }
+    }
+  }
+  const missingData: Record<string, CompareCell>[] = diagnostics
+    .sort((a, b) => a.e.rowNum - b.e.rowNum)
+    .map(({ e, notes }) => ({
       row: e.rowNum,
       id: e.id || null,
       barcode: e.barcode || null,
       sku: e.sku || null,
       name: e.name || null,
-      missing: e.missing.join(", ") || null,
+      price: e.product?.price ?? null,
+      missing: notes.join(", ") || null,
       in_catalog: e.id && localById.has(e.id) ? "yes" : "no",
     }));
+  placeholderUpcs.sort((a, b) => byId(String(a.id), String(b.id)));
 
   missingLocally.sort((a, b) => byId(String(a.id), String(b.id)));
   priceDiffs.sort(
@@ -338,7 +413,7 @@ export function buildCompareReport(table: string[][]): CompareReport {
         key: "barcodeMismatches",
         title: "UPC mismatches for the same id",
         description:
-          "The local product has a different UPC than the export for the same NetSuite id. A scan of the export UPC will not find this item.",
+          "The local product has a different UPC than the export for the same NetSuite id. A scan of the export UPC will not find this item. Placeholder UPCs are listed separately.",
         idColumns: ["id", "export_upc_holder"],
         columns: [
           { key: "id", label: "NetSuite id" },
@@ -356,7 +431,7 @@ export function buildCompareReport(table: string[][]): CompareReport {
         key: "sharedUpcs",
         title: "UPCs shared by more than one id in the export",
         description:
-          "Only one product can own a UPC locally, so these items overwrite each other on every sync. Local holder is the id that currently owns the UPC.",
+          "Only one product can own a UPC locally, so these items overwrite each other on every sync. Counted over every export row, including repeated ids. Local holder is the id that currently owns the UPC.",
         idColumns: ["local_holder"],
         columns: [
           { key: "barcode", label: "UPC" },
@@ -369,10 +444,30 @@ export function buildCompareReport(table: string[][]): CompareReport {
     ),
     toList(
       {
-        key: "missingData",
-        title: "Export rows with no UPC or no price",
+        key: "placeholderUpcs",
+        title: "Placeholder UPCs",
         description:
-          "Rows missing a UPC (or with a placeholder UPC), a price, a name, or an id. The sync and the CSV import reject these.",
+          'Items whose export or local UPC is a placeholder such as "0" or "NO UPC". The importer accepts them as they are, but a scan can\'t find them, and only one item can hold each placeholder locally. Never counted as UPC mismatches.',
+        idColumns: ["id"],
+        columns: [
+          { key: "id", label: "NetSuite id" },
+          { key: "export_barcode", label: "Export UPC" },
+          { key: "local_barcode", label: "Local UPC" },
+          { key: "sku", label: "SKU" },
+          { key: "name", label: "Name" },
+          { key: "price", label: "Export price", numeric: true },
+          { key: "note", label: "Note" },
+          { key: "in_catalog", label: "In catalog" },
+        ],
+      },
+      placeholderUpcs,
+    ),
+    toList(
+      {
+        key: "missingData",
+        title: "Export rows with missing data or a duplicate id",
+        description:
+          "Rows missing a UPC, a price, a name, or an id (the sync and the CSV import reject these), and rows that repeat an id: those lose to the row the importer keeps, shown with their own UPC and price.",
         idColumns: ["id"],
         columns: [
           { key: "row", label: "CSV row", numeric: true },
@@ -380,7 +475,8 @@ export function buildCompareReport(table: string[][]): CompareReport {
           { key: "barcode", label: "UPC" },
           { key: "sku", label: "SKU" },
           { key: "name", label: "Name" },
-          { key: "missing", label: "Missing" },
+          { key: "price", label: "Price", numeric: true },
+          { key: "missing", label: "Problem" },
           { key: "in_catalog", label: "In catalog" },
         ],
       },

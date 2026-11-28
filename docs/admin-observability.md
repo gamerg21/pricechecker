@@ -33,18 +33,19 @@ Successful barcode lookups are still not logged.
 
 ## NetSuite compare report
 
-Upload a **full** NetSuite item export: every item that should be in the catalog, in the same CSV format the importer accepts (`internalid, Display Name, Sales Description, Item Name (Variant), Price (Variant), …, UPC Code (Variant), …, Last Modified`). Use an export without the filters of the delta saved search, otherwise items those filters drop show up as "local but not in export". The report is keyed by NetSuite internal id, with the UPC as secondary key, and writes no products.
+Upload a **full** NetSuite item export: every item that should be in the catalog, in the same CSV format the importer accepts (`internalid, Display Name, Sales Description, Item Name (Variant), Price (Variant), …, UPC Code (Variant), …, Last Modified`). Use an export without the filters of the delta saved search, otherwise items those filters drop show up as "local but not in export". The report is keyed by NetSuite internal id, with the UPC as secondary key, and writes no products. When an id appears on more than one row, the per-id comparison uses the row the importer would keep (same precedence as `normalizeImportBatch`: newest Last Modified, then the more complete row). The shared-UPC and duplicate-id lists are built from every raw row, before that de-dup.
 
 | List | Meaning |
 |------|---------|
-| Missing locally | Ids in the export with no local product. "Importable: no" means the sync and the importer would reject the row as it is (no UPC, no price, …). |
+| Missing locally | Ids in the export with no local product. "Importable: no" means the sync and the importer would reject the row as it is (no UPC, no price, …). The problem column also notes a placeholder UPC, and an id the importer would drop because another id in the export keeps its UPC. |
 | Local, not in export | Local products whose id isn't in the export: likely inactive or removed in NetSuite. The app never deletes these by itself. |
 | Price differences | Same id, different retail or wholesale price (delta = export − local). |
-| UPC mismatches | Same id, different UPC. A note flags "differs only by leading zeros" (usually the export was opened and saved in a spreadsheet) and when another item holds the export UPC locally. |
-| Shared UPCs | One UPC on more than one id in the export. Only one product can own a UPC locally, so these overwrite each other. |
-| No UPC / price | Rows missing a UPC (or with a placeholder such as `0`), a price, a name, or an id. |
+| UPC mismatches | Same id, different UPC. A note flags "differs only by leading zeros" (usually the export was opened and saved in a spreadsheet) and when another item holds the export UPC locally. Placeholder UPCs are never counted here. |
+| Shared UPCs | One UPC on more than one id anywhere in the export, including rows that repeat an id. Only one product can own a UPC locally, so these overwrite each other. |
+| Placeholder UPCs | Ids whose export or local UPC is a placeholder (`0`, `NO UPC`). The importer accepts these as they are, but a scan can't find them, and only one item can hold each placeholder locally. They are their own category, not rejections. |
+| Missing data / duplicate ids | Rows missing a UPC, a price, a name, or an id (the sync and the importer reject these), and every row that repeats an id, marked "duplicate id" with that losing row's own UPC and price. |
 
-The page shows the first 200 rows of each list; "Download CSV" has all of them. UPCs are never converted to numbers, so leading zeros are kept in the downloads. A spreadsheet app may still strip them on open unless you import the column as text. Only the latest summary (counts, time, file name, admin) is stored, in `app_settings` under `netsuiteCompareLastSummary`. Every run is written to the activity log (`outcome = compare`). The limit is 10 MB, same as CSV import. About 40k rows take about a second, and the server is busy for that time (syncs arriving then wait for it). In the worst case, when nearly every row differs, the response is around 10 MB.
+The page shows the first 200 rows of each list; "Download CSV" has all of them. UPCs are never converted to numbers, so leading zeros are kept in the downloads. A spreadsheet app may still strip them on open unless you import the column as text. Only the latest summary (counts, time, file name, admin) is stored, in `app_settings` under `netsuiteCompareLastSummary`. Every run is written to the activity log (`outcome = compare`). The limit is 10 MB, same as CSV import. A larger upload is refused with HTTP 413 from its `Content-Length` header, before the body is read. Only one compare runs at a time; a second one started meanwhile gets HTTP 429 ("Another NetSuite compare is already running"). About 40k rows take about a second, and the server is busy for that time (syncs arriving then wait for it). In the worst case, when nearly every row differs, the response is around 10 MB.
 
 ## Price history and last seen
 
