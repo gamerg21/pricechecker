@@ -304,7 +304,7 @@ DATA=/opt/pricechecker/data
    chown pricechecker:pricechecker "$DATA/price-checker.db" &&
    chmod 600 "$DATA/price-checker.db" &&
    systemctl start price-checker &&
-   curl -s http://127.0.0.1:3100/api/health
+   curl -sS --retry 5 --retry-connrefused --retry-delay 2 http://127.0.0.1:3100/api/health
    ```
 
    Optionally restore the kiosk logo from the same night (only after the step above printed a health status):
@@ -390,6 +390,6 @@ ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
   ls -la "$DATA"
   systemctl start price-checker
   echo "OK: rolled back; app started"
-  curl -s http://127.0.0.1:3100/api/health
+  curl -sS --retry 5 --retry-connrefused --retry-delay 2 http://127.0.0.1:3100/api/health
 )
 ```
