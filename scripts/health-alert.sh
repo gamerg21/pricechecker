@@ -83,8 +83,15 @@ if out="$(curl -sS --max-time 15 --retry 3 --retry-connrefused --retry-delay 5 \
   body="${out%$'\n'*}"
 fi
 
-body_status="$(printf '%s' "$body" | sed -n 's/.*"status":"\([a-z]*\)".*/\1/p' | head -n 1)"
-body_reasons="$(printf '%s' "$body" | sed -n 's/.*"reasons":\[\([^]]*\)\].*/\1/p' | head -n 1 | sed 's/","/; /g; s/^"//; s/"$//')"
+if command -v jq >/dev/null 2>&1; then
+  # Top-level fields only; tolerant of any JSON spacing.
+  body_status="$(printf '%s' "$body" | jq -r 'if type == "object" then (.status // empty) else empty end' 2>/dev/null | head -n 1 || true)"
+  body_reasons="$(printf '%s' "$body" | jq -r 'if type == "object" then ((.reasons // []) | map(tostring) | join("; ")) else empty end' 2>/dev/null || true)"
+else
+  # Fallback without jq: first "status" value (the endpoint emits it first), any spacing.
+  body_status="$(printf '%s' "$body" | sed -n 's/^[^"]*"status"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' | head -n 1)"
+  body_reasons="$(printf '%s' "$body" | sed -n 's/.*"reasons"[[:space:]]*:[[:space:]]*\[\([^]]*\)\].*/\1/p' | head -n 1 | sed 's/"[[:space:]]*,[[:space:]]*"/; /g; s/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+fi
 
 # Trust the body only for a 200 (ok/degraded) or a 503 that says down (the app's
 # own "database unreadable" answer). Anything else, e.g. a proxy's 502 page or a
