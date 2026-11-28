@@ -56,9 +56,17 @@ export function usDateToEpoch(value: string | null | undefined): number | null {
 }
 
 // One-time backfill of updated_at_ts for rows imported before this column existed.
-// Cheap no-op once populated (the COUNT short-circuits).
+// Guarded by a flag: rows synced later without a source Last Modified date keep a
+// NULL timestamp on purpose (they rank oldest), and must not be re-stamped from
+// their text updated_at (the import time) on every restart.
 {
-  const pending = (
+  // app_settings is created again (idempotently) further down with the other tables.
+  db.exec(`CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+  const flagKey = "productsUpdatedTsBackfilledAt";
+  const flagged = db
+    .prepare(`SELECT 1 FROM app_settings WHERE key = ?`)
+    .get(flagKey);
+  const pending = flagged ? 0 : (
     db
       .prepare(`SELECT COUNT(*) AS c FROM products WHERE updated_at_ts IS NULL`)
       .get() as { c: number }
@@ -76,6 +84,11 @@ export function usDateToEpoch(value: string | null | undefined): number | null {
       }
     });
     tx(rows);
+  }
+  if (!flagged) {
+    db.prepare(
+      `INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)`,
+    ).run(flagKey, new Date().toISOString());
   }
 }
 

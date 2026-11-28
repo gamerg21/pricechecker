@@ -46,7 +46,7 @@ const updateByIdStmt = db.prepare(`
       currency = @currency,
       image_url = @imageUrl,
       updated_at = @updatedAt,
-      updated_at_ts = @updatedAtTs
+      updated_at_ts = COALESCE(@updatedAtTs, updated_at_ts)
   WHERE id = @id;
 `);
 
@@ -61,7 +61,7 @@ const updateByBarcodeStmt = db.prepare(`
       currency = @currency,
       image_url = @imageUrl,
       updated_at = @updatedAt,
-      updated_at_ts = @updatedAtTs
+      updated_at_ts = COALESCE(@updatedAtTs, updated_at_ts)
   WHERE barcode = @barcode;
 `);
 
