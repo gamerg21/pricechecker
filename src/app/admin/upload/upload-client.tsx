@@ -1,8 +1,6 @@
 "use client";
 
-import Link from "next/link";
 import { useCallback, useRef, useState } from "react";
-import { logoutAction } from "../actions";
 
 type UploadResult = {
   success: boolean;
@@ -93,7 +91,7 @@ export function UploadClient() {
   const isUploading = state.status === "uploading";
 
   return (
-    <main className="min-h-screen bg-slate-100 p-6 text-slate-900">
+    <main className="p-4 text-slate-900 sm:p-6">
       <div className="mx-auto max-w-3xl space-y-4 rounded-xl bg-white p-6 shadow">
         <header className="flex flex-col gap-3 border-b border-slate-200 pb-4 sm:flex-row sm:items-start sm:justify-between">
           <div>
@@ -102,46 +100,6 @@ export function UploadClient() {
               Upload a NetSuite/Celigo CSV export to update the product database.
             </p>
           </div>
-          <nav className="flex flex-wrap gap-2 text-sm">
-            <Link
-              href="/admin"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Admin home
-            </Link>
-            <Link
-              href="/admin/products"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Products
-            </Link>
-            <Link
-              href="/admin/settings"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Settings
-            </Link>
-            <Link
-              href="/admin/activity"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Activity log
-            </Link>
-            <Link
-              href="/"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Price checker
-            </Link>
-            <form action={logoutAction}>
-              <button
-                type="submit"
-                className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                Sign out
-              </button>
-            </form>
-          </nav>
         </header>
 
         {/* Drop zone */}

@@ -2,7 +2,7 @@ import Link from "next/link";
 import { requireAdminSession } from "@/lib/admin-audit";
 import { getRouteHealth, type DailyPoint } from "@/lib/api-activity-repository";
 import { countProductsCreatedInLastDays, getProductCount } from "@/lib/products-repository";
-import { AdminNav, formatAgo, formatUtc } from "./_components/admin-nav";
+import { formatAgo, formatUtc } from "./_components/admin-nav";
 
 export const dynamic = "force-dynamic";
 
@@ -167,7 +167,7 @@ export default async function AdminHomePage() {
   const syncTone = staleMs > 6 * 60 * 60 * 1000 ? "bad" : staleMs > 60 * 60 * 1000 ? "warn" : "good";
 
   return (
-    <main className="min-h-screen bg-slate-100 p-6 text-slate-900">
+    <main className="p-4 text-slate-900 sm:p-6">
       <div className="mx-auto max-w-6xl space-y-6 rounded-xl bg-white p-6 shadow">
         <header className="flex flex-col gap-3 border-b border-slate-200 pb-4 sm:flex-row sm:items-start sm:justify-between">
           <div>
@@ -176,7 +176,6 @@ export default async function AdminHomePage() {
               Celigo → NetSuite sync health, catalog size, and admin tools. Times are UTC.
             </p>
           </div>
-          <AdminNav current="/admin" />
         </header>
 
         <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">

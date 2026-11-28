@@ -12,7 +12,6 @@ import {
   type SearchParamsRecord as SearchParams,
 } from "@/lib/activity-filters";
 import {
-  AdminNav,
   formatUtc,
   levelStyles,
   netsuiteItemUrl,
@@ -96,7 +95,7 @@ export default async function AdminActivityPage({
   const hasFilters = Object.values(filters).some(Boolean);
 
   return (
-    <main className="min-h-screen bg-slate-100 p-6 text-slate-900">
+    <main className="p-4 text-slate-900 sm:p-6">
       <div className="mx-auto max-w-7xl space-y-4 rounded-xl bg-white p-6 shadow">
         <header className="flex flex-col gap-3 border-b border-slate-200 pb-4 sm:flex-row sm:items-start sm:justify-between">
           <div>
@@ -106,7 +105,6 @@ export default async function AdminActivityPage({
               logged. Times are UTC. Older rows are pruned per the retention setting.
             </p>
           </div>
-          <AdminNav current="/admin/activity" />
         </header>
 
         <form method="get" className="grid gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-3 lg:grid-cols-7">

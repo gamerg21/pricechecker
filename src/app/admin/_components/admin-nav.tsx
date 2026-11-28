@@ -1,37 +1,3 @@
-import Link from "next/link";
-import { logoutAction } from "../actions";
-
-const NAV_LINKS = [
-  { href: "/admin", label: "Dashboard" },
-  { href: "/admin/products", label: "Products" },
-  { href: "/admin/upload", label: "CSV import" },
-  { href: "/admin/activity", label: "Activity log" },
-  { href: "/admin/sync-errors", label: "Sync errors" },
-  { href: "/admin/settings", label: "Settings" },
-  { href: "/", label: "Price checker" },
-];
-
-const linkClass =
-  "rounded-lg border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50";
-
-/** Shared header nav for server-rendered admin pages. */
-export function AdminNav({ current }: { current?: string }) {
-  return (
-    <nav className="flex flex-wrap gap-2 text-sm">
-      {NAV_LINKS.filter((l) => l.href !== current).map((link) => (
-        <Link key={link.href} href={link.href} className={linkClass}>
-          {link.label}
-        </Link>
-      ))}
-      <form action={logoutAction}>
-        <button type="submit" className={linkClass}>
-          Sign out
-        </button>
-      </form>
-    </nav>
-  );
-}
-
 export function formatUtc(iso: string | null | undefined): string {
   if (!iso) return "—";
   return iso.replace("T", " ").replace(/\.\d{3}Z$/, "Z");
