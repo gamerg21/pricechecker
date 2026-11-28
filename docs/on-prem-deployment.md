@@ -362,9 +362,10 @@ ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
   set -euo pipefail
   : "${DATA:?}" "${ROLLBACK:?}"
   [ -d "$ROLLBACK" ] || { echo "STOP: $ROLLBACK is not a directory; set ROLLBACK first"; exit 1; }
+  # Check before stopping anything, so a wrong directory or a re-run leaves the app up.
+  [ -e "$ROLLBACK/price-checker.db" ] || { echo "STOP: no pre-restore database in $ROLLBACK"; exit 1; }
   systemctl stop price-checker
   systemctl is-active --quiet price-checker && { echo "STOP: the app did not stop"; exit 1; }
-  [ -e "$ROLLBACK/price-checker.db" ] || { echo "STOP: no pre-restore database in $ROLLBACK"; exit 1; }
   shopt -s nullglob
   # 1. Set the restored file and its own -wal/-shm aside; $DATA must end up empty of them.
   # Only the three SQLite files; other price-checker.db.* files (old .bak copies) are left alone.
