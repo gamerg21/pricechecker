@@ -1,6 +1,7 @@
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { auth } from "@/auth";
+import { findUserByUsername } from "@/lib/users-repository";
 import {
   appendApiActivity,
   type AppendApiActivityInput,
@@ -54,13 +55,21 @@ export function logAdminAction(ctx: AdminContext, entry: AdminLogEntry): void {
 export async function requireAdminSession(): Promise<{ username: string }> {
   const session = await auth();
   if (!session?.user) redirect("/admin/login");
-  return { username: session.user.name ?? "admin" };
+  const username = session.user.name ?? "";
+  // Sessions are JWTs, so a removed user's cookie stays valid until it expires.
+  // Re-check the account and clear the session if it no longer exists.
+  if (!username || !findUserByUsername(username)) redirect(SESSION_ENDED_PATH);
+  return { username };
 }
+
+/** Route handler that clears the session cookie, then shows the login page. */
+export const SESSION_ENDED_PATH = "/api/admin/session-ended";
 
 /** For route handlers: returns a 401 response when not signed in, else null. */
 export async function adminApiGuard(): Promise<Response | null> {
   const session = await auth();
-  if (!session?.user) {
+  const username = session?.user?.name;
+  if (!session?.user || !username || !findUserByUsername(username)) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
   return null;

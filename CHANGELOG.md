@@ -4,6 +4,7 @@
 
 ### Added
 - Shared admin navigation bar (sticky header, active-page highlighting, mobile menu) with quick links to both scan pages: the kiosk (`/`) and employee lookup (`/lookup`).
+- User management page (`/admin/users`): list admins with last sign-in and recent failed sign-ins, add users, reset passwords, and remove users (cannot remove yourself or the last admin; removal is confirmed by typing the username). All changes are audited.
 - Admin dashboard with sync health tiles (24h ok/error, error rate, last successful sync, products, new products in 7 days) and daily ok/error charts.
 - Activity log filters (level, route, status, date range, free text), server-side pagination, expandable detail with the stored request payload, and CSV export.
 - Sync errors view: rejected NetSuite items grouped by internal id with count, first/last seen, latest reason, NetSuite link, and catalog status.
@@ -14,6 +15,7 @@
 - Optional `NETSUITE_ACCOUNT_ID` setting turns NetSuite item ids in the admin views into links.
 
 ### Changed
+- Admin sessions are re-checked against the users table, so a removed admin is signed out on their next request instead of when their session token expires.
 - `/api/sync/products` returns 400 instead of 500 for a JSON `null`/non-object body.
 - nginx example forwards `X-Request-ID` for log correlation.
 

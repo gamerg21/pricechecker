@@ -17,6 +17,7 @@ const NAV_LINKS = [
   { href: "/admin/activity", label: "Activity log" },
   { href: "/admin/sync-errors", label: "Sync errors" },
   { href: "/admin/upload", label: "CSV import" },
+  { href: "/admin/users", label: "Users" },
   { href: "/admin/settings", label: "Settings" },
 ];
 
