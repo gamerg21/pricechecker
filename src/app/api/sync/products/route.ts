@@ -55,6 +55,8 @@ function hasRequiredFields(product: Partial<ProductRecord>) {
       product.sku &&
       product.name &&
       typeof product.price === "number" &&
+      Number.isFinite(product.price) &&
+      product.price >= 0 &&
       product.currency &&
       product.imageUrl != null &&
       product.updatedAt,

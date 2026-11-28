@@ -21,26 +21,40 @@ function getString(record: CeligoRecord, ...keys: string[]): string {
 /** Plain or currency-formatted amounts: "12", "12.5", "$1,234.56", "-3.00". */
 const AMOUNT_PATTERN = /^-?\$?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$|^-?\$?\s*\.\d+$/;
 
-/** First well-formed number among `keys`, or null when none is present/valid. */
-function getOptionalNumber(record: CeligoRecord, ...keys: string[]): number | null {
+function parseAmount(v: unknown): number | null | "absent" {
+  if (v == null) return "absent";
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v === "string") {
+    const t = v.trim();
+    if (!t) return "absent";
+    if (!AMOUNT_PATTERN.test(t)) return null;
+    const n = Number(t.replace(/[$,\s]/g, ""));
+    return Number.isFinite(n) ? n : null;
+  }
+  return null; // boolean, object, etc.
+}
+
+/**
+ * Retail price: the first present field decides. A present but malformed value
+ * ("1.2.3", "1e2", "N/A", true, {}) rejects the record (null) rather than silently
+ * falling back to a different price field. Blank/missing fields fall through.
+ */
+function getStrictAmount(record: CeligoRecord, ...keys: string[]): number | null {
   for (const key of keys) {
-    const v = record[key];
-    if (typeof v === "number" && Number.isFinite(v)) return v;
-    if (typeof v === "string") {
-      const t = v.trim();
-      if (!t) continue; // blank: try the next field
-      // A present but malformed value ("1.2.3", "1e2", "N/A") rejects the record
-      // rather than silently falling back to a different price field.
-      if (!AMOUNT_PATTERN.test(t)) return null;
-      const n = Number(t.replace(/[$,\s]/g, ""));
-      return Number.isFinite(n) ? n : null;
-    }
+    const parsed = parseAmount(record[key]);
+    if (parsed === "absent") continue;
+    return parsed;
   }
   return null;
 }
 
+/** Lenient: first well-formed value among `keys`, skipping malformed ones; else 0. */
 function getNumber(record: CeligoRecord, ...keys: string[]): number {
-  return getOptionalNumber(record, ...keys) ?? 0;
+  for (const key of keys) {
+    const parsed = parseAmount(record[key]);
+    if (typeof parsed === "number") return parsed;
+  }
+  return 0;
 }
 
 const PRICE_KEYS = ["Price (Variant)", "price", "basePrice", "unitPrice"] as const;
@@ -61,7 +75,7 @@ export function describeCeligoRecordProblem(record: CeligoRecord): {
   if (
     !getString(record, "Display Name", "displayName", "name", "Item Name (Variant)", "Item Name", "itemName", "itemid", "sku")
   ) missingFields.push("name");
-  const price = getOptionalNumber(record, ...PRICE_KEYS);
+  const price = getStrictAmount(record, ...PRICE_KEYS);
   if (price == null || price < 0) missingFields.push("price");
   return { missingFields, receivedKeys: Object.keys(record).slice(0, 50) };
 }
@@ -165,7 +179,7 @@ export function celigoRecordToProduct(record: CeligoRecord): ProductRecord | nul
   );
   // A missing or unparseable retail price is rejected rather than shown as $0.00.
   // An explicit 0 from NetSuite is kept (service items, unpriced items).
-  const price = getOptionalNumber(record, ...PRICE_KEYS);
+  const price = getStrictAmount(record, ...PRICE_KEYS);
   const rawWholesale = getNumber(
     record,
     "Wholesale Price",

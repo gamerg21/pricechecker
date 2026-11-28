@@ -196,7 +196,9 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
       // Augment with the sortable epoch derived from the US-format updatedAt.
       const row = {
         ...product,
-        updatedAtTs: usDateToEpoch(product.updatedAt),
+        // Undated records store no timestamp, so they rank oldest in later conflicts
+        // instead of looking newest because of their import time.
+        updatedAtTs: product.updatedAtFromSource === false ? null : usDateToEpoch(product.updatedAt),
         createdAtTs: now,
       };
       const existingById = findByIdStmt.get(product.id) as ProductRow | undefined;
