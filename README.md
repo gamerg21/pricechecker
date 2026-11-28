@@ -106,6 +106,16 @@ Optional security:
 - UI view: `http://localhost:3100/admin/products`
 - API view: `GET http://localhost:3100/api/admin/products?limit=100`
 
+### Admin observability
+
+- `/admin` — sync health dashboard (24h ok/error, error rate, last successful sync, new products).
+- `/admin/activity` — filterable, paginated activity/audit log with CSV export.
+- `/admin/sync-errors` — rejected NetSuite items grouped by internal id, with reasons.
+- `/admin/settings` — activity log retention.
+
+Sync responses now also include `createdCount` / `updatedCount` (additive). Details,
+schema, and retention behavior: [docs/admin-observability.md](docs/admin-observability.md).
+
 ## Preventing the on-screen keyboard
 
 The app uses `inputMode="none"` so some browsers don’t show the keyboard when the barcode field is focused. **Whether the keyboard appears is largely controlled on the device**, not in the web app.

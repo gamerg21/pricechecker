@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Admin dashboard with sync health tiles (24h ok/error, error rate, last successful sync, products, new products in 7 days) and daily ok/error charts.
+- Activity log filters (level, route, status, date range, free text), server-side pagination, expandable detail with the stored request payload, and CSV export.
+- Sync errors view: rejected NetSuite items grouped by internal id with count, first/last seen, latest reason, NetSuite link, and catalog status.
+- Structured activity columns: outcome, NetSuite item id, barcode, SKU, reason, duration, request id, client IP, admin actor, and a redacted 8 KB copy of rejected sync payloads.
+- Audit rows for admin logins (including failures), logout, kiosk settings changes, logo and CSV uploads, retention changes, and exports.
+- Sync and CSV upload responses include `createdCount` / `updatedCount`; products record a first-seen time.
+- Activity log retention (default 30 days success, 180 days errors) configurable in Settings or via env, with batched background pruning and a daily rollup table.
+
+### Changed
+- `/api/sync/products` returns 400 instead of 500 for a JSON `null`/non-object body.
+- nginx example forwards `X-Request-ID` for log correlation.
+
+### Notes
+- First start on an existing database runs a one-time migration (new columns, three indexes, daily rollup backfill). See docs/admin-observability.md.
+
 ## 1.0.0 - 2026-04-18
 
 ### Added
