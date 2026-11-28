@@ -1,0 +1,27 @@
+# Example: alert on health status changes.
+# Install as /etc/systemd/system/price-checker-health-alert.service together with
+# price-checker-health-alert.timer.example (as .timer). Adjust User and paths.
+#
+# Set ALERT_WEBHOOK_URL (and optionally ALERT_WEBHOOK_FORMAT=text for ntfy-style
+# endpoints) in /opt/pricechecker/.env. Without it, transitions are only logged:
+#   journalctl -u price-checker-health-alert
+#
+# sudo systemctl daemon-reload
+# sudo systemctl enable --now price-checker-health-alert.timer
+
+[Unit]
+Description=Price Checker health alert (status-change webhook)
+After=network-online.target price-checker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=pricechecker
+Group=pricechecker
+WorkingDirectory=/opt/pricechecker
+EnvironmentFile=-/opt/pricechecker/.env
+# Keeps the last status in /var/lib/price-checker-health/health-status.
+StateDirectory=price-checker-health
+ExecStart=/opt/pricechecker/scripts/health-alert.sh
+NoNewPrivileges=true
+PrivateTmp=true

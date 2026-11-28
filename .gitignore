@@ -45,6 +45,9 @@ yarn-error.log*
 *.db-wal
 *.db-shm
 
+# local database backups (scripts/backup-db.sh default BACKUP_DIR)
+/backups/
+
 # uploaded kiosk screensaver logo (user-specific, not for public repo)
 /public/kiosk-screensaver.*
 
