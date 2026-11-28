@@ -30,6 +30,7 @@ Successful barcode lookups are still not logged.
 ## Retention
 
 - Defaults: 30 days for `success`/`info` rows, 180 days for `error` rows.
+- Set `NETSUITE_ACCOUNT_ID` to turn NetSuite item ids into links in the admin views (left as plain text when unset).
 - Precedence: value saved on the Settings page > `ACTIVITY_RETENTION_SUCCESS_DAYS` / `ACTIVITY_RETENTION_ERROR_DAYS` env > default.
 - Pruning runs after a new activity row is written, at most once an hour (every 30 s while a backlog remains), in batches of 1,000 rows with a ~200 ms time budget per run, so sync requests are never blocked for long.
 - `api_activity_daily` keeps per-day/route/level counts forever (a few rows per day), so the dashboard chart keeps history after raw rows are pruned.

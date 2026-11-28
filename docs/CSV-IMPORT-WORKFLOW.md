@@ -16,7 +16,7 @@ sudo /usr/local/bin/pricechecker-import-csv /path/to/export.csv
 
 ## Current tested sample path
 ```bash
-sudo /usr/local/bin/pricechecker-import-csv /tmp/PriceCheckerItemExportToyWorldIncResults134-small.csv
+sudo /usr/local/bin/pricechecker-import-csv /tmp/price-checker-item-export-sample.csv
 ```
 
 ## Typical future workflow

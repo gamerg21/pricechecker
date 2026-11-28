@@ -115,7 +115,7 @@ function rowToRecord(headers: string[], values: string[]): CeligoRecord {
 
 const defaultCsv = path.join(
   process.cwd(),
-  "data/samples/PriceCheckerItemExportToyWorldIncResults134-small.csv",
+  "data/samples/price-checker-item-export-sample.csv",
 );
 
 const csvPath = path.resolve(process.argv[2] ?? defaultCsv);

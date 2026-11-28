@@ -65,8 +65,13 @@ export function statusStyles(status: number) {
   return "text-slate-700";
 }
 
-export const NETSUITE_ITEM_URL = "https://9728427.app.netsuite.com/app/common/item/item.nl?id=";
-
-export function netsuiteItemUrl(itemId: string): string {
-  return `${NETSUITE_ITEM_URL}${encodeURIComponent(itemId)}`;
+/**
+ * Deep link to an item in NetSuite, built from NETSUITE_ACCOUNT_ID
+ * (e.g. "1234567" or "1234567-sb1"). Returns undefined when unset, so the
+ * item id renders as plain text instead of a link.
+ */
+export function netsuiteItemUrl(itemId: string): string | undefined {
+  const account = process.env.NETSUITE_ACCOUNT_ID?.trim().toLowerCase().replace(/_/g, "-");
+  if (!account || !/^[a-z0-9-]+$/.test(account)) return undefined;
+  return `https://${account}.app.netsuite.com/app/common/item/item.nl?id=${encodeURIComponent(itemId)}`;
 }
