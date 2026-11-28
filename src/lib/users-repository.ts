@@ -120,7 +120,7 @@ export function countRecentLoginFailures(
          SUM(CASE WHEN @ip IS NOT NULL AND client_ip = @ip THEN 1 ELSE 0 END) AS by_ip
        FROM api_activity
        WHERE route = '/admin/login' AND level = 'error' AND created_at >= @since
-         AND outcome IN ('login_failed', 'login_throttled')`,
+         AND outcome = 'login_failed'`,
     )
     .get({ username, ip: clientIp, since }) as { by_user: number | null; by_ip: number | null };
   return { byUser: row.by_user ?? 0, byIp: row.by_ip ?? 0 };

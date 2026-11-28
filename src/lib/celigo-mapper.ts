@@ -18,13 +18,19 @@ function getString(record: CeligoRecord, ...keys: string[]): string {
   return "";
 }
 
-/** First parseable number among `keys`, or null when none is present/parseable. */
+/** Plain or currency-formatted amounts: "12", "12.5", "$1,234.56", "-3.00". */
+const AMOUNT_PATTERN = /^-?\$?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$|^-?\$?\s*\.\d+$/;
+
+/** First well-formed number among `keys`, or null when none is present/valid. */
 function getOptionalNumber(record: CeligoRecord, ...keys: string[]): number | null {
   for (const key of keys) {
     const v = record[key];
     if (typeof v === "number" && Number.isFinite(v)) return v;
     if (typeof v === "string") {
-      const n = parseFloat(v.replace(/[^0-9.-]/g, ""));
+      const t = v.trim();
+      // Reject malformed values ("1.2.3", "1e2", "N/A") instead of guessing a price.
+      if (!AMOUNT_PATTERN.test(t)) continue;
+      const n = Number(t.replace(/[$,\s]/g, ""));
       if (Number.isFinite(n)) return n;
     }
   }

@@ -157,7 +157,7 @@ export type UpsertOutcome =
   | "skipped_stale";
 
 export type UpsertResult = {
-  /** Number of records written (same as the legacy upsertProducts return value). */
+  /** Number of records written (excludes skipped_stale). */
   total: number;
   created: number;
   updated: number;
@@ -203,13 +203,17 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
       const existingByBarcode = findByBarcodeStmt.get(product.barcode) as ProductRow | undefined;
 
       if (existingById && existingByBarcode && existingById.id !== existingByBarcode.id) {
-        // Compare parsed timestamps, not raw US-format strings (which sort wrong).
-        // Missing timestamps are treated as oldest so any real date wins.
-        // The barcode belongs to another item; it moves to the incoming item only when
-        // the incoming record is at least as new as the row currently holding it.
+        // The barcode belongs to another item. The incoming record wins only when it is
+        // at least as new as BOTH stored rows it would overwrite (its own row and the
+        // barcode holder). Compare parsed timestamps, not raw US-format strings.
+        // Unparseable timestamps count as oldest. (Records with no Last Modified at
+        // all get the import time in the mapper, so they count as newest.)
         const incomingTs = row.updatedAtTs ?? -Infinity;
-        const holderTs = existingByBarcode.updated_at_ts ?? -Infinity;
-        if (incomingTs < holderTs) {
+        const newestStoredTs = Math.max(
+          existingByBarcode.updated_at_ts ?? -Infinity,
+          existingById.updated_at_ts ?? -Infinity,
+        );
+        if (incomingTs < newestStoredTs) {
           record(product, "skipped_stale", existingByBarcode.id);
           continue;
         }
@@ -227,6 +231,12 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
 
       if (existingByBarcode) {
         // A different item id already owns this barcode (shared UPC in NetSuite).
+        // Only take it over with data at least as new, so two items sharing a UPC
+        // don't overwrite each other with stale data on alternating syncs.
+        if ((row.updatedAtTs ?? -Infinity) < (existingByBarcode.updated_at_ts ?? -Infinity)) {
+          record(product, "skipped_stale", existingByBarcode.id);
+          continue;
+        }
         updateByBarcodeStmt.run(row);
         record(product, "barcode_reassigned", existingByBarcode.id);
         continue;
@@ -237,7 +247,8 @@ export function upsertProductsDetailed(products: ProductRecord[]): UpsertResult 
     }
   });
   transaction(products);
-  result.total = products.length;
+  // Records written; skipped_stale records changed nothing.
+  result.total = products.length - result.skipped_stale;
   return result;
 }
 

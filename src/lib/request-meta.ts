@@ -14,7 +14,9 @@ const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,100}$/;
  * Client IP as seen behind nginx. X-Real-IP is preferred because nginx sets it to
  * $remote_addr (not client-controllable); the first X-Forwarded-For hop is the
  * fallback for direct LAN access, where Next.js fills XFF from the socket.
- * Values are only used for display/audit, never for auth decisions.
+ * Used for display/audit and the best-effort per-IP login throttle only; on direct
+ * LAN access (not via nginx) the header is client-controlled, so never rely on it
+ * alone for an auth decision.
  */
 export function clientIpFromHeaders(headers: HeaderSource): string | null {
   const realIp = headers.get("x-real-ip")?.trim();

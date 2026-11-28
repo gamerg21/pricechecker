@@ -157,6 +157,11 @@ export default async function AdminUsersPage({
                         <button type="submit" className={buttonClass}>
                           Save password
                         </button>
+                        <p className="text-xs text-slate-500 sm:col-span-3">
+                          {isMe
+                            ? "You'll be signed out and asked to sign in with the new password."
+                            : "This signs the user out of any open sessions."}
+                        </p>
                       </form>
                     </details>
 
