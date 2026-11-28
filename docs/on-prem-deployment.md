@@ -385,7 +385,7 @@ ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
     { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; } && { [ ! -e "$f" ] && [ ! -L "$f" ]; } || { echo "STOP: moving $name back failed"; exit 1; }
   done
   for name in "${files[@]}"; do
-    if { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; }; then chown pricechecker:pricechecker "$DATA/$name"; fi
+    if { [ -e "$DATA/$name" ] || [ -L "$DATA/$name" ]; }; then chown -h pricechecker:pricechecker "$DATA/$name"; fi
   done
   ls -la "$DATA"
   systemctl start price-checker
