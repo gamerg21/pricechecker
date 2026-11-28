@@ -5,13 +5,13 @@ import {
   logAdminAction,
   type AdminContext,
 } from "@/lib/admin-audit";
-import { parseCsv, rowToRecord } from "@/lib/csv-parser";
+import { MAX_CSV_UPLOAD_BYTES, parseCsv, rowToRecord } from "@/lib/csv-parser";
 import { celigoRecordToProduct } from "@/lib/celigo-mapper";
 import { normalizeImportBatch } from "@/lib/product-import-normalizer";
 import { getProductCount, upsertProductsDetailed } from "@/lib/products-repository";
 
 const ROUTE = "/api/admin/upload-csv";
-const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
+const MAX_FILE_SIZE = MAX_CSV_UPLOAD_BYTES;
 
 function logUpload(
   ctx: AdminContext,

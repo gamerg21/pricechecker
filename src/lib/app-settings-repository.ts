@@ -146,3 +146,48 @@ export function setActivityRetention(successDays: number, errorDays: number): vo
   upsertSettingStmt.run(ACTIVITY_RETENTION_SUCCESS_DAYS_KEY, String(successDays));
   upsertSettingStmt.run(ACTIVITY_RETENTION_ERROR_DAYS_KEY, String(errorDays));
 }
+
+// --- NetSuite compare report -------------------------------------------------
+
+const NETSUITE_COMPARE_SUMMARY_KEY = "netsuiteCompareLastSummary";
+
+/** Counts from the latest NetSuite compare report (the lists themselves are not stored). */
+export type CompareSummary = {
+  comparedAt: string;
+  fileName: string;
+  fileSize: number;
+  actor: string | null;
+  durationMs: number;
+  /** Data rows in the export (header excluded). */
+  exportRows: number;
+  /** Distinct NetSuite ids in the export. */
+  exportIds: number;
+  /** Extra rows that repeated an id already seen in the export. */
+  duplicateIdRows: number;
+  /** Export rows with an explicit 0 (or negative) retail price. */
+  exportZeroPriceRows: number;
+  localProducts: number;
+  counts: {
+    missingLocally: number;
+    localNotInExport: number;
+    priceDiffs: number;
+    barcodeMismatches: number;
+    sharedUpcs: number;
+    missingData: number;
+  };
+};
+
+export function getLastCompareSummary(): CompareSummary | null {
+  const row = getSettingStmt.get(NETSUITE_COMPARE_SUMMARY_KEY) as SettingRow | undefined;
+  if (!row) return null;
+  try {
+    const parsed = JSON.parse(row.value) as CompareSummary;
+    return parsed && typeof parsed.comparedAt === "string" && parsed.counts ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setLastCompareSummary(summary: CompareSummary): void {
+  upsertSettingStmt.run(NETSUITE_COMPARE_SUMMARY_KEY, JSON.stringify(summary));
+}
