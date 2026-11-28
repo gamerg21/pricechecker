@@ -57,17 +57,20 @@ export function listBarcodeConflicts(options: {
         AND created_at >= @since AND barcode IS NOT NULL
     ),
     batch AS (
-      SELECT CAST(json_extract(j.value, '$.barcode') AS TEXT) AS barcode,
-        CAST(json_extract(j.value, '$.id') AS TEXT) AS item_id,
-        json_extract(j.value, '$.outcome') AS outcome,
+      -- Only object entries: json_extract on a non-JSON scalar would raise and
+      -- break the whole page.
+      SELECT CAST(CASE WHEN j.type = 'object' THEN json_extract(j.value, '$.barcode') END AS TEXT) AS barcode,
+        CAST(CASE WHEN j.type = 'object' THEN json_extract(j.value, '$.id') END AS TEXT) AS item_id,
+        CASE WHEN j.type = 'object' THEN json_extract(j.value, '$.outcome') END AS outcome,
         a.created_at,
-        CAST(json_extract(j.value, '$.displacedId') AS TEXT) AS displaced
+        CAST(CASE WHEN j.type = 'object' THEN json_extract(j.value, '$.displacedId') END AS TEXT) AS displaced
       FROM api_activity a,
         -- Invalid JSON becomes '{}' so json_each yields nothing instead of failing.
         json_each(CASE WHEN json_valid(a.detail_json) THEN a.detail_json ELSE '{}' END, '$.barcodeConflicts') j
       WHERE a.route IN ('/api/sync/products', '/api/admin/upload-csv') AND a.level = 'success'
         AND a.created_at >= @since
         AND a.detail_json LIKE '%"barcodeConflicts"%'
+        AND j.type = 'object'
     ),
     c AS (
       SELECT * FROM single

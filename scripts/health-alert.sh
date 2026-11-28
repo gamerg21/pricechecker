@@ -85,8 +85,8 @@ fi
 
 if command -v jq >/dev/null 2>&1; then
   # Top-level fields only; tolerant of any JSON spacing.
-  body_status="$(printf '%s' "$body" | jq -r 'if type == "object" then (.status // empty) else empty end' 2>/dev/null | head -n 1 || true)"
-  body_reasons="$(printf '%s' "$body" | jq -r 'if type == "object" then ((.reasons // []) | map(tostring) | join("; ")) else empty end' 2>/dev/null || true)"
+  body_status="$(printf '%s' "$body" | jq -rs 'last | if type == "object" then (.status // empty) else empty end' 2>/dev/null | head -n 1 || true)"
+  body_reasons="$(printf '%s' "$body" | jq -rs 'last | if type == "object" then ((.reasons // []) | map(tostring) | join("; ")) else empty end' 2>/dev/null || true)"
 else
   # Fallback without jq: first "status" value (the endpoint emits it first), any spacing.
   body_status="$(printf '%s' "$body" | sed -n 's/^[^"]*"status"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' | head -n 1)"

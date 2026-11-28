@@ -277,7 +277,7 @@ DATA=/opt/pricechecker/data
 2. Decompress into a private work directory and check the copy:
 
    ```bash
-   WORK="$(mktemp -d)"                    # mode 700, unique name
+   WORK="$(mktemp -d -p /var/tmp)"        # mode 700, unique name; /var/tmp is on disk (/tmp may be RAM)
    gunzip -c "$BACKUP" > "$WORK/restore.db"
    sqlite3 "$WORK/restore.db" "PRAGMA integrity_check;"     # must print: ok
    ```
@@ -297,7 +297,7 @@ DATA=/opt/pricechecker/data
 4. Copy the restored file in, give it to the service user, and start the app:
 
    ```bash
-   [ ! -e "$DATA/price-checker.db" ] &&
+   ! ls "$DATA"/price-checker.db* >/dev/null 2>&1 &&   # no db, -wal or -shm may remain
    cp -- "$WORK/restore.db" "$DATA/price-checker.db" &&
    chown pricechecker:pricechecker "$DATA/price-checker.db" &&
    chmod 600 "$DATA/price-checker.db" &&
