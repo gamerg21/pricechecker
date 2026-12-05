@@ -10,15 +10,17 @@
 #   1. refuses unless everything looks as expected (see "Preflight" below), including a
 #      backup destination (BACKUP_DIR) outside the app directory
 #   2. creates the build user (pricechecker-build: no login, no home, not in the app's
-#      group, never root or the app user; listed in /etc/cron.deny and /etc/at.deny) and
+#      group, never root or the app user; listed in /etc/cron.deny and /etc/at.deny, and
+#      refused if /etc/cron.allow or /etc/at.allow lists it) and
 #      /etc/price-checker/auto-update.conf (repository URL) when missing
 #   3. builds the first release from the commit the checkout is on, as the build user,
 #      in a staging directory next to it, while the app keeps running (throwaway
 #      SQLITE_PATH, per-build npm cache, timeout). The build user cannot read the live
 #      checkout (its "other" permissions are removed) or the new shared/. Before root
-#      touches the result: no build-user process may be left, ACLs are stripped, no file
-#      may have a second hard link, the tree is made root-owned, and no path root writes
-#      to may be a symlink (else it refuses). Needs fs.protected_hardlinks=1 and setfacl.
+#      touches the result: no build-user process, crontab or at job may be left, ACLs are
+#      stripped, no file may have a hard link outside the tree, the tree is made
+#      root-owned, and no path root writes to may be a symlink (else it refuses). Needs
+#      fs.protected_hardlinks=1 and setfacl.
 #   4. pauses the backup and health-alert timers and syncs (shared/state/sync-paused),
 #      stops the app, copies the database (with -wal/-shm), .env and the kiosk logo into
 #      shared/, renames the old checkout to /opt/pricechecker.pre-release-<stamp> and the
@@ -27,8 +29,9 @@
 #      and health-alert units at the new paths (the app's also keeps it from starting while
 #      a release switch journal exists, unless the updater starts it: ExecCondition=),
 #      installs price-checker-auto-update.service
-#      and price-checker-update-resume.service (enabled: finishes an interrupted release
-#      switch at boot) from deploy/ unless they exist, and starts the app
+#      and price-checker-update-resume.service from deploy/ unless they exist, enables the
+#      resume unit (also when it existed: it finishes an interrupted release switch at
+#      boot, and the updater refuses to run without it), and starts the app
 #   6. checks /api/health (a healthy answer, then VERIFY_PROBES in a row). Any failure from
 #      step 4 on (an error, a failed check, Ctrl-C, SIGTERM, SIGHUP) runs one undo that
 #      looks at what is on disk: its drop-ins and units removed, daemon-reload, paths
@@ -47,11 +50,16 @@
 # HEALTH_URL [http://127.0.0.1:3100/api/health], VERIFY_TIMEOUT [180], VERIFY_PROBES [3],
 # VERIFY_PROBE_INTERVAL [20], BUILD_TIMEOUT [2700], MAINTENANCE_FLAG
 # [/run/price-checker/maintenance], UPDATER_START_FLAG [/run/price-checker/updater-start],
-# CRON_DENY [/etc/cron.deny], AT_DENY [/etc/at.deny], BUILD_PATH [system PATH].
+# CRON_DENY [/etc/cron.deny], AT_DENY [/etc/at.deny], CRON_ALLOW [/etc/cron.allow],
+# AT_ALLOW [/etc/at.allow], CRON_SPOOL_DIRS [/var/spool/cron/crontabs /var/spool/cron/tabs
+# /var/spool/cron], BUILD_PATH [system PATH].
 set -euo pipefail
 umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Commands run as the app or build user inherit the working directory; one they cannot
+# enter (sudo from a home directory) makes find, git and npm fail or warn.
+cd /
 log() { echo "migrate: $*"; }
 die() {
   echo "migrate: REFUSING: $*" >&2
@@ -88,6 +96,9 @@ MAINTENANCE_FLAG="${MAINTENANCE_FLAG:-/run/price-checker/maintenance}"
 UPDATER_START_FLAG="${UPDATER_START_FLAG:-/run/price-checker/updater-start}"
 CRON_DENY="${CRON_DENY:-/etc/cron.deny}"
 AT_DENY="${AT_DENY:-/etc/at.deny}"
+CRON_ALLOW="${CRON_ALLOW:-/etc/cron.allow}"
+CRON_SPOOL_DIRS="${CRON_SPOOL_DIRS:-/var/spool/cron/crontabs /var/spool/cron/tabs /var/spool/cron}"
+AT_ALLOW="${AT_ALLOW:-/etc/at.allow}"
 BUILD_PATH="${BUILD_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
 DEFAULT_REPO_URL="https://github.com/gamerg21/pricechecker.git"
 FIRST_VERSIONED_TAG="v1.3.0"
@@ -282,6 +293,25 @@ else
   NEED_BUILD_USER=1
 fi
 
+# Whether cron (or at) would accept jobs from USER: an allow file exists and lists it, or
+# there is none and the deny file does not list it (same rule as scripts/auto-update.sh).
+sched_permits() { # USER ALLOW DENY
+  local f="$3"
+  [[ -e "$2" ]] && f="$2"
+  if awk -v u="$1" '{gsub(/^[ \t]+|[ \t]+$/, "")} $0 == u {found = 1} END {exit !found}' "$f" 2>/dev/null; then
+    [[ "$f" == "$2" ]]
+  else
+    [[ "$f" != "$2" ]]
+  fi
+}
+# An allow file wins over the deny file the migration writes: one that lists the build
+# user would let it schedule jobs that run outside a build.
+for pair in "cron:$CRON_ALLOW" "at:$AT_ALLOW"; do
+  if [[ -e "${pair#*:}" ]] && sched_permits "$BUILD_USER" "${pair#*:}" /nonexistent; then
+    die "${pair#*:} lists the build user $BUILD_USER, so ${pair%%:*} would run its jobs; remove it from that file"
+  fi
+done
+
 # Repository: only from the root-owned config (or the public default), never from the
 # checkout's origin, which the app user controls.
 AUTO_UPDATE_REPO_URL="" AUTO_UPDATE_ALLOWED_SIGNERS="" AUTO_UPDATE_VERIFY_SIGNATURES="" AUTO_UPDATE_ALLOW_UNSIGNED=""
@@ -298,9 +328,15 @@ REPO_URL="${AUTO_UPDATE_REPO_URL:-$DEFAULT_REPO_URL}"
 [[ -n "$REPO_URL" && ! "$REPO_URL" =~ [[:space:]] ]] || die "AUTO_UPDATE_REPO_URL in $CONF_FILE is invalid"
 
 unit_exists "$SERVICE" || die "systemd unit $SERVICE.service not found"
-for u in "$UPDATE_UNIT" "$RESUME_UNIT"; do
+for u in "$UPDATE_UNIT" "$RESUME_UNIT" price-checker; do
   [[ -f "$DEPLOY_DIR/$u.service.example" ]] || die "$DEPLOY_DIR/$u.service.example not found: run this script from a checkout of the release that ships it"
 done
+# The app's start gate (ExecCondition=, continuation lines included) as the example unit
+# has it, with this install's paths.
+GATE_LINE="$(awk '/^ExecCondition=/ {f = 1} f {print; if ($0 !~ /\\$/) exit}' "$DEPLOY_DIR/price-checker.service.example" |
+  sed -e "s|/opt/pricechecker|$APP_BASE|g" -e "s|/run/price-checker/updater-start|$UPDATER_START_FLAG|g")"
+[[ "$GATE_LINE" == ExecCondition=+/bin/sh* && "$GATE_LINE" == *"$APP_BASE/shared/state/switch-in-progress"* &&
+  "$GATE_LINE" == *"$UPDATER_START_FLAG"* ]] || die "no usable ExecCondition= in $DEPLOY_DIR/price-checker.service.example"
 wd="$(systemctl show -p WorkingDirectory --value "$SERVICE")"
 [[ "$wd" == "$APP_BASE" ]] || die "$SERVICE runs in '$wd', expected $APP_BASE"
 for u in "$SERVICE" "$BACKUP_UNIT" "$HEALTH_UNIT"; do
@@ -439,6 +475,9 @@ undo() {
     systemctl daemon-reload
     log "removed ${ours[*]}"
   fi
+  if ((${ENABLED_RESUME:-0})) && [[ " ${ours[*]-} " != *" $SYSTEMD_DIR/$RESUME_UNIT.service "* ]]; then
+    systemctl disable "$RESUME_UNIT.service" # it was there, not enabled, before this run
+  fi
   if exists "$LEGACY"; then
     # Renamed aside: whatever is at APP_BASE now is the new layout.
     if exists "$APP_BASE"; then
@@ -513,6 +552,8 @@ deny_build_user() { # FILE: add BUILD_USER to a cron/at deny list, keeping what 
 }
 deny_build_user "$CRON_DENY"
 deny_build_user "$AT_DENY"
+sched_permits "$BUILD_USER" "$CRON_ALLOW" "$CRON_DENY" && die "cron would still accept jobs from $BUILD_USER ($CRON_ALLOW, $CRON_DENY)"
+sched_permits "$BUILD_USER" "$AT_ALLOW" "$AT_DENY" && die "at would still accept jobs from $BUILD_USER ($AT_ALLOW, $AT_DENY)"
 if ((NEED_CONF)); then
   install -d -m 755 -- "$(dirname -- "$CONF_FILE")"
   printf '%s\n' "# scripts/auto-update.sh settings only root may change. Parsed, never executed." \
@@ -555,14 +596,29 @@ BUILD_WORK="$STAGING/releases/.build-$TAG"
 # Processes of the build user: none may outlive the build, since root works on what it
 # left (the non-root test mode builds as the invoking user and skips this).
 build_user_procs() { [[ "$NONROOT_TEST" != 1 ]] && pgrep -u "$BUILD_USER" >/dev/null 2>&1; }
-stop_build_user() { # SIGKILL every process of the build user (and drop its cron/at jobs); 1 when one survives
+# Remove the build user's crontab and at jobs, then confirm none is left (no spool file, crontab -l shows
+# nothing, atq lists none of its jobs); 1 and JOBS_LEFT when one is.
+clear_build_user_jobs() {
   local j
-  if [[ "$NONROOT_TEST" != 1 ]]; then
+  JOBS_LEFT=""
+  [[ "$NONROOT_TEST" != 1 ]] || return 0
+  if command -v crontab >/dev/null 2>&1; then
     crontab -r -u "$BUILD_USER" 2>/dev/null || true
-    if command -v atq >/dev/null 2>&1; then
-      for j in $(atq 2>/dev/null | awk -v u="$BUILD_USER" '$NF == u {print $1}'); do atrm "$j" 2>/dev/null || true; done
-    fi
+    if [[ -n "$(crontab -l -u "$BUILD_USER" 2>/dev/null)" ]]; then JOBS_LEFT="its crontab"; fi
   fi
+  # crontab -l/-r refuse a user cron.deny lists, even for root, but cron still runs a
+  # crontab that user made before: its spool file is removed and checked directly.
+  for d in $CRON_SPOOL_DIRS; do
+    if [[ -f "$d/$BUILD_USER" || -L "$d/$BUILD_USER" ]]; then rm -f -- "$d/$BUILD_USER" || true; fi
+    if [[ -e "$d/$BUILD_USER" || -L "$d/$BUILD_USER" ]]; then JOBS_LEFT="${JOBS_LEFT:+$JOBS_LEFT and }its crontab ($d/$BUILD_USER)"; fi
+  done
+  if command -v atq >/dev/null 2>&1; then
+    for j in $(atq 2>/dev/null | awk -v u="$BUILD_USER" '$NF == u {print $1}'); do atrm "$j" 2>/dev/null || true; done
+    if [[ -n "$(atq 2>/dev/null | awk -v u="$BUILD_USER" '$NF == u')" ]]; then JOBS_LEFT="${JOBS_LEFT:+$JOBS_LEFT and }its at jobs"; fi
+  fi
+  [[ -z "$JOBS_LEFT" ]]
+}
+stop_build_user() { # SIGKILL every process of the build user; 1 when one survives
   for _ in $(seq 1 50); do
     build_user_procs || return 0
     pkill -KILL -u "$BUILD_USER" 2>/dev/null || true
@@ -571,6 +627,7 @@ stop_build_user() { # SIGKILL every process of the build user (and drop its cron
   ! build_user_procs
 }
 stop_build_user || die "processes of $BUILD_USER survive SIGKILL"
+clear_build_user_jobs || die "could not remove $JOBS_LEFT of $BUILD_USER"
 log "building $TAG ($HEAD_COMMIT) as $BUILD_USER while the app keeps running"
 install -d -o "$BUILD_USER" -g "$BUILD_GROUP" -m 700 -- "$REL_TMP" "$BUILD_WORK" "$BUILD_WORK/home" "$BUILD_WORK/db"
 git --git-dir="$STAGING/repo.git" archive --format=tar "$HEAD_COMMIT" | runuser -u "$BUILD_USER" -- tar -x -C "$REL_TMP" -f - ||
@@ -598,19 +655,24 @@ for _ in $(seq 1 25); do
 done
 if build_user_procs; then
   stop_build_user || true
+  clear_build_user_jobs || true
   die "processes of $BUILD_USER were still running after the build (killed); the build is not used and the live app was not touched"
 fi
 chown_root -h root:root "$REL_TMP" "$BUILD_WORK"
 chmod 700 -- "$REL_TMP" "$BUILD_WORK"
 stop_build_user || die "processes of $BUILD_USER survive SIGKILL"
+clear_build_user_jobs || die "could not remove $JOBS_LEFT of $BUILD_USER (cron/at jobs the build left); the live app was not touched"
 rm -rf -- "$BUILD_WORK"
 BUILD_WORK=""
 ((build_rc == 0)) || die "the build failed (exit $build_rc); the live app was not touched ($STAGING is left for inspection)"
 # As in scripts/auto-update.sh: the build user's ACLs removed (without following links)
-# and no second hard link to any file, before the recursive chown.
+# and no file with a hard link outside the tree (links inside it, which npm ci makes for
+# package binaries, are fine), before the recursive chown.
 setfacl -R -P -b -k -- "$REL_TMP" || die "could not remove ACLs from $REL_TMP"
-hardlinked="$(find "$REL_TMP" -xdev ! -type d -links +1 -print -quit 2>/dev/null)" || die "could not scan $REL_TMP"
-[[ -z "$hardlinked" ]] || die "the build left a file with more than one hard link (${hardlinked#"$REL_TMP"/}); the live app was not touched"
+# Inode and link count only (names, newlines included, never reach the counting).
+hl_scan="$(find "$REL_TMP" -xdev ! -type d -links +1 -printf '%i %n\n' 2>/dev/null)" || die "could not scan $REL_TMP for hard links"
+hl_bad="$(printf '%s\n' "$hl_scan" | awk 'NF == 2 {n[$1]++; links[$1] = $2} END {for (i in n) if (n[i] != links[i]) {print i; exit}}')"
+[[ -z "$hl_bad" ]] || die "the build left a file with a hard link outside the release ($(find "$REL_TMP" -xdev -inum "$hl_bad" -printf '%P' -quit 2>/dev/null | tr -c '[:print:]' '?')); the live app was not touched"
 chown_root -hR "root:$APP_GROUP" "$REL_TMP"
 chmod -R u+rwX,g+rX,g-w,o-rwx -- "$REL_TMP"
 real_or_absent() { # PATH d|f: not a symlink; absent, or a directory (d) / regular file (f)
@@ -633,6 +695,8 @@ printf '%s\n' "$HEAD_COMMIT" >"$REL_TMP/.release-commit"
 chmod 640 -- "$REL_TMP/.release-commit"
 chown_root -h "root:$APP_GROUP" "$REL_TMP/public" "$REL_TMP/public/kiosk-screensaver.png" "$REL_TMP/.release-commit"
 chown_root "$APP_USER:$APP_GROUP" "$REL_TMP/.next/cache"
+# On disk before the switch (unflushed after a power cut, its files come back empty).
+sync -f -- "$REL_TMP" || die "could not flush $REL_TMP to disk (syncfs)"
 mv -T -- "$REL_TMP" "$STAGING/releases/$TAG"
 ln -s -- "releases/$TAG" "$STAGING/current"
 
@@ -687,6 +751,8 @@ if [[ -f "$LOGO_SRC" ]]; then
   install -o "$APP_USER" -g "$APP_GROUP" -m 644 -- "$LOGO_SRC" "$STAGING/shared/public/kiosk-screensaver.png" || die "copying the logo failed"
 fi
 
+# The copied database is on disk before the app opens it (and writes on top of it).
+sync -f -- "$STAGING/shared/data" || die "could not flush the copied database to disk (syncfs)"
 fail_point copied
 rm -f -- "$STAGING/$STAGING_MARKER"
 log "renaming $APP_BASE -> $LEGACY and $STAGING -> $APP_BASE"
@@ -695,6 +761,7 @@ fail_point renamed-old
 PHASE=moved-old
 fail_point moved-old
 mv -T -- "$STAGING" "$APP_BASE" || die "could not move $STAGING into place"
+sync -- "$(dirname -- "$APP_BASE")" || log "WARNING: could not flush $(dirname -- "$APP_BASE") to disk"
 fail_point renamed-new
 PHASE=moved-new
 SYNC_FLAG="$APP_BASE/shared/state/sync-paused"
@@ -714,10 +781,10 @@ EnvironmentFile=-$APP_BASE/shared/.env
 Environment=SQLITE_PATH=$APP_BASE/shared/data/price-checker.db
 Environment=KIOSK_LOGO_PATH=$APP_BASE/shared/public/kiosk-screensaver.png
 Environment=SYNC_PAUSE_FILE=$APP_BASE/shared/state/sync-paused
-# While a release switch journal exists only the updater starts the app (it creates
-# $UPDATER_START_FLAG for its own starts; /run is empty after a reboot): no boot or
-# manual start runs a release, possibly the old one, before the switch is resolved.
-ExecCondition=/bin/sh -c 'test ! -e $APP_BASE/shared/state/switch-in-progress || test -e $UPDATER_START_FLAG'
+# Start gate (see deploy/price-checker.service.example): while a release switch journal
+# exists, only the updater's start permit ($UPDATER_START_FLAG) lets a start through, so
+# no boot or manual start runs a release, possibly the old one, mid-switch.
+$GATE_LINE
 ExecStart=
 ExecStart=$NPM_BIN run start --prefix $APP_BASE/current"
 for u in ${EXTRA_UNITS[@]+"${EXTRA_UNITS[@]}"}; do
@@ -742,7 +809,8 @@ ExecStart=$APP_BASE/bin/health-alert.sh"
   fi
 done
 # The updater's unit and the boot-time resume unit, unless the admin has their own.
-INSTALLED_RESUME=0
+RESUME_WAS_ENABLED=0
+if systemctl is-enabled --quiet "$RESUME_UNIT.service" 2>/dev/null; then RESUME_WAS_ENABLED=1; fi
 install_unit() { # NAME (without .service)
   local dest="$SYSTEMD_DIR/$1.service"
   if exists "$dest"; then
@@ -756,12 +824,15 @@ install_unit() { # NAME (without .service)
     die "could not write $dest"
   fi
   log "installed $dest"
-  [[ "$1" != "$RESUME_UNIT" ]] || INSTALLED_RESUME=1
 }
 install_unit "$UPDATE_UNIT"
 install_unit "$RESUME_UNIT"
 systemctl daemon-reload
-if ((INSTALLED_RESUME)); then systemctl enable "$RESUME_UNIT.service" || die "systemctl enable $RESUME_UNIT failed"; fi
+# Enabled whether this run installed it or it was there: the updater refuses to run
+# without it (it pairs with the app's start gate).
+ENABLED_RESUME=0
+if ((!RESUME_WAS_ENABLED)); then ENABLED_RESUME=1; fi
+systemctl enable "$RESUME_UNIT.service" || die "systemctl enable $RESUME_UNIT failed"
 fail_point dropins
 
 log "starting $SERVICE on $TAG"

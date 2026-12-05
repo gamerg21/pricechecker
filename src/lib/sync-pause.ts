@@ -15,6 +15,28 @@ function exists(path: string): boolean {
   }
 }
 
+export type SyncGateConfig = {
+  /** False when SYNC_PAUSE_FILE is unset: syncs are never paused. */
+  enabled: boolean;
+  /** Resolved path of the pause flag (SYNC_PAUSE_FILE), or null. */
+  flag: string | null;
+  /** Resolved path of the switch journal (SYNC_PAUSE_JOURNAL or its default), or null. */
+  journal: string | null;
+};
+
+/**
+ * The gate's effective settings, as this process resolved them from its environment
+ * (unit Environment= and EnvironmentFile= alike). /api/health reports them so
+ * scripts/auto-update.sh can check, before it switches, that the running app would
+ * honour its pause. Paths only; nothing secret.
+ */
+export function getSyncGateConfig(): SyncGateConfig {
+  const flag = process.env.SYNC_PAUSE_FILE?.trim();
+  if (!flag) return { enabled: false, flag: null, journal: null };
+  const journal = process.env.SYNC_PAUSE_JOURNAL?.trim() || join(dirname(flag), "switch-in-progress");
+  return { enabled: true, flag, journal };
+}
+
 /**
  * True while scripts/auto-update.sh has paused syncs:
  *  - its switch journal exists (SYNC_PAUSE_JOURNAL, default `switch-in-progress` next to
@@ -29,9 +51,8 @@ function exists(path: string): boolean {
  * counts as "not paused"; only an existing journal pauses without a fresh flag.
  */
 export function isSyncPaused(now: number = Date.now()): boolean {
-  const file = process.env.SYNC_PAUSE_FILE?.trim();
-  if (!file) return false;
-  const journal = process.env.SYNC_PAUSE_JOURNAL?.trim() || join(dirname(file), "switch-in-progress");
+  const { enabled, flag: file, journal } = getSyncGateConfig();
+  if (!enabled || !file || !journal) return false;
   if (exists(journal)) return true;
   try {
     const age = now - statSync(file).mtimeMs;
