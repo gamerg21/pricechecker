@@ -41,11 +41,14 @@
 #   5. notify mode: send "vB available" once per tag and stop.
 #   6. preflight: tools, fs.protected_hardlinks=1, the build user (not root, not the app
 #      user; cron and at refuse its jobs: CRON_ALLOW/CRON_DENY, AT_ALLOW/AT_DENY), the
-#      resume unit enabled and the app unit's ExecCondition= checking the journal and the
-#      start permit, leftovers of interrupted builds removed, free disk on each
-#      filesystem (release + 2 x (database + WAL)), current health, and the sync gate as
-#      the running app reports it in /api/health (on, with our flag and journal; for a
-#      release before 1.3.0, the unit's Environment= and EnvironmentFile= settings).
+#      resume unit enabled for boot ("enabled", linked in multi-user.target.wants), the
+#      app unit's current start gate (ExecCondition= run as root, with this version's mark,
+#      the journal, the permit, this updater's path and the hold check), leftovers of
+#      interrupted builds removed, free disk on each filesystem (release + 2 x (database
+#      + WAL)), current health, and the sync gate: as the running app reports it in
+#      /api/health from 1.3.0 on (enabled, on the sha256 of our flag and journal paths),
+#      and as the unit's environment gives it to the next start (Environment=,
+#      EnvironmentFile=, UnsetEnvironment=; checked again before the new release starts).
 #      Alerts once per tag and reason.
 #   7. build releases/<tag>.tmp as the build user (pricechecker-build, no access to
 #      shared/ or other releases), with a throwaway SQLITE_PATH and a per-build npm cache,
@@ -55,7 +58,8 @@
 #      hard link outside the tree, the tree is root:pricechecker and read-only for the
 #      app, and no path root writes to is a symlink (one is fails the build).
 #   8. switch, journalled phase by phase (each phase written and fsynced before the step
-#      it names): pause syncs and alerts, stop the app, copy the database with VACUUM INTO
+#      it names): check the unit's sync gate again, pause syncs and alerts, stop the app,
+#      copy the database with VACUUM INTO
 #      (+ quick_check, size and hash recorded), switch `current` (directory fsynced), start
 #      the app. The free space for the copy and a rollback is checked again right before.
 #      While the journal exists the app unit's ExecCondition= lets only the updater start
@@ -64,12 +68,15 @@
 #   9. verify /api/health: a healthy answer within VERIFY_TIMEOUT, then VERIFY_PROBES
 #      consecutive healthy answers VERIFY_PROBE_INTERVAL apart, each reporting the tag's
 #      version (required from v1.3.0; older releases may report none) and the sync gate
-#      on our flag and journal (from v1.3.0)
+#      on our paths and paused (from v1.3.0), all from the process the start started:
+#      the unit's MainPID and NRestarts must not change (a crash that Restart= repaired
+#      between two probes fails it)
 #  10. on failure: stop, switch back, stage the pre-update copy next to the database,
 #      quick_check and fsync it, move the failed database files aside (-wal/-shm first),
 #      rename the staged copy into place, fsync it and both directories (again on every
 #      resume; a failed fsync holds), start and verify. If that fails too: urgent alert
-#      (journal kept). Until `committed`, every failure rolls back in full.
+#      (journal kept). Until `committed`, every failure rolls back in full. A link or a
+#      journal removal that cannot be fsynced holds too.
 #  11. flush the release and `current` to disk, commit (journalled) and only then un-pause
 #      syncs; prune old releases and copies,
 #      install the ops scripts from the same commit the release was built from
@@ -104,11 +111,14 @@
 #                                    check off explicitly, 1 without a file is refused
 #   AUTO_UPDATE_ALLOW_UNSIGNED       1: allow AUTO_UPDATE=on without signature checks
 #                                    (refused and alerted otherwise)
+# Run it as $APP_BASE/bin/auto-update.sh (that full path; the units do): the app unit's
+# start gate recognizes the updater by it. Other paths are refused, except for --dry-run.
 # Paths and tuning (environment only): APP_BASE (/opt/pricechecker), APP_USER
 # (pricechecker), BUILD_USER (pricechecker-build), SERVICE (price-checker), MAIN_BRANCH
 # (main), STATE_DIR ($STATE_DIRECTORY or /var/lib/price-checker-update), MAINTENANCE_FLAG
 # (/run/price-checker/maintenance), UPDATER_START_FLAG (/run/price-checker/updater-start,
 # must match the app unit's ExecCondition=), RESUME_UNIT (price-checker-update-resume),
+# SYSTEMD_DIR (/etc/systemd/system; where the resume unit's boot link is checked),
 # CRON_ALLOW, CRON_DENY, AT_ALLOW, AT_DENY (/etc/cron.allow, ...), CRON_SPOOL_DIRS
 # (/var/spool/cron/crontabs /var/spool/cron/tabs /var/spool/cron), SYNC_PAUSE_FILE
 # ($APP_BASE/shared/state/sync-paused; the app must report the same in /api/health),
@@ -195,6 +205,10 @@ MAINTENANCE_FLAG="${MAINTENANCE_FLAG:-/run/price-checker/maintenance}"
 # survives a reboot.
 START_FLAG="${UPDATER_START_FLAG:-/run/price-checker/updater-start}"
 RESUME_UNIT="${RESUME_UNIT:-price-checker-update-resume}"
+SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
+# The app unit's start gate must carry this mark (deploy/price-checker.service.example):
+# an older gate is refused, since it lacks checks this updater relies on.
+START_GATE_MARK="g=price-checker-start-gate-v2;"
 CRON_ALLOW="${CRON_ALLOW:-/etc/cron.allow}" CRON_DENY="${CRON_DENY:-/etc/cron.deny}"
 CRON_SPOOL_DIRS="${CRON_SPOOL_DIRS:-/var/spool/cron/crontabs /var/spool/cron/tabs /var/spool/cron}"
 AT_ALLOW="${AT_ALLOW:-/etc/at.allow}" AT_DENY="${AT_DENY:-/etc/at.deny}"
@@ -210,6 +224,11 @@ NON_ROOT_TEST="${AUTO_UPDATE_ALLOW_NON_ROOT:-}" # tests only
 
 if [[ "$(id -u)" != 0 && -z "$NON_ROOT_TEST" ]]; then
   die "must run as root (it switches releases and manages the service)"
+fi
+# The app unit's start gate recognizes the updater by this exact path in its command line
+# (see "Start permit"): run from anywhere else, its starts would be skipped mid-switch.
+if [[ "$DRY_RUN" == 0 && "$0" != "$OPS_BIN/auto-update.sh" ]]; then
+  die "run it as $OPS_BIN/auto-update.sh (that full path, as the units do): the app unit's start gate lets only that command start the app during a switch (now: $0)"
 fi
 
 # A configuration error stops the run, except while a switch journal waits to be resolved:
@@ -355,6 +374,10 @@ SWITCH_ACTIVE=0 # 1 while a switch is in progress and no deliberate exit was tak
 PERMIT_OWNED=0  # 1 while START_FLAG is the permit this process wrote
 HOLD_EXIT=0     # 1 when leaving deliberately with the switch journal kept (a hold)
 URGENT_SENT=0   # 1 once this run has sent an urgent alert
+# 1 when the run resolved the journal (gone, durably) and leaves with a deliberate, already
+# reported outcome that still exits non-zero: a finished rollback, or configuration errors
+# reported after the switch was resolved. A --resume ending so is not a resume failure.
+RESOLVED_EXIT=0
 # shellcheck disable=SC2317 # called from the EXIT trap
 cleanup() {
   local rc=$?
@@ -368,7 +391,8 @@ cleanup() {
   if declare -F permit_on_exit >/dev/null; then permit_on_exit; fi
   # A failed boot-time resume (the resume unit) always calls a human, also when it failed
   # before any switch step (lock timeout, layout check, unreadable journal).
-  if [[ "$DO_RESUME" == 1 && "$DRY_RUN" == 0 && "$rc" != 0 && "$URGENT_SENT" == 0 ]] && declare -F send >/dev/null; then
+  if [[ "$DO_RESUME" == 1 && "$DRY_RUN" == 0 && "$rc" != 0 && "$URGENT_SENT" == 0 ]] && declare -F send >/dev/null &&
+    ! [[ "$RESOLVED_EXIT" == 1 && ! -e "$JOURNAL" && ! -L "$JOURNAL" ]]; then
     local state="While ${JOURNAL} exists the app does not start and syncs stay paused; after fixing the cause: sudo ${OPS_BIN}/auto-update.sh --resume."
     [[ -e "$JOURNAL" ]] || state="The switch journal is gone (the interrupted update was rolled back or its outcome is final); check that ${SERVICE} runs the expected release."
     send "[${ALERT_NAME}] URGENT: auto-update --resume (finishing an interrupted release switch, e.g. at boot) exited with ${rc}. ${state} Check: journalctl -u ${RESUME_UNIT}. Log: $(log_tail 8)" \
@@ -406,11 +430,21 @@ release_of() { # basename of the release a link points to; empty when not a vali
 }
 
 # Atomically point link $1 at releases/$2 (relative target, then rename over the link),
-# then fsync the directory so the rename survives a power cut.
+# then fsync the directory so the rename survives a power cut. 1 when either fails
+# (POINT_REASON says which): a link that may not survive a power cut is not "switched".
 point_link() {
   local link="$1" tag="$2" tmp="$1.new-$$"
-  ln -sfn -- "releases/$tag" "$tmp" && mv -Tf -- "$tmp" "$link" || return 1
-  sync -- "$(dirname -- "$link")" || log "WARNING: could not fsync $(dirname -- "$link") after repointing $link"
+  POINT_REASON=""
+  if ! { ln -sfn -- "releases/$tag" "$tmp" && mv -Tf -- "$tmp" "$link"; }; then
+    rm -f -- "$tmp" 2>/dev/null || true
+    POINT_REASON="could not repoint $link at releases/$tag"
+    return 1
+  fi
+  if [[ -n "$NON_ROOT_TEST" && "${AUTO_UPDATE_TEST_LINK_SYNC_FAIL:-}" == "$tag" ]] || ! sync -- "$(dirname -- "$link")"; then
+    POINT_REASON="repointed $link at releases/$tag but could not fsync $(dirname -- "$link") (the change may not survive a power cut)"
+    log "WARNING: $POINT_REASON"
+    return 1
+  fi
   return 0
 }
 
@@ -509,9 +543,25 @@ journal_write() { # PHASE: J_PHASE changes only when the phase is on disk
   log "WARNING: could not write the switch journal $JOURNAL (phase $1)"
   return 1
 }
+# Remove the journal durably: unlink, fsync shared/state, and only then remove the start
+# permit (until the removal is on disk the journal may come back, and the permit is what
+# lets the app start meanwhile). 1 and JOURNAL_CLEAR_REASON when either step fails; the
+# caller holds.
 journal_clear() {
-  rm -f -- "$JOURNAL" 2>/dev/null || log "WARNING: could not remove $JOURNAL"
+  JOURNAL_CLEAR_REASON=""
+  local t="${AUTO_UPDATE_TEST_JOURNAL_CLEAR_FAIL:-}"
+  [[ -n "$NON_ROOT_TEST" ]] || t=""
+  if [[ "$t" == unlink ]] || ! rm -f -- "$JOURNAL" 2>/dev/null; then
+    JOURNAL_CLEAR_REASON="could not remove the switch journal $JOURNAL"
+  elif [[ "$t" == fsync ]] || ! sync -- "$SHARED_STATE" 2>/dev/null; then
+    JOURNAL_CLEAR_REASON="removed the switch journal $JOURNAL but could not fsync $SHARED_STATE (the removal may not survive a power cut)"
+  fi
+  if [[ -n "$JOURNAL_CLEAR_REASON" ]]; then
+    log "WARNING: $JOURNAL_CLEAR_REASON"
+    return 1
+  fi
   permit_remove
+  return 0
 }
 phase_rank() {
   case "$1" in
@@ -547,8 +597,9 @@ journal_read() { # parse and validate; returns 1 when the journal is unusable
 
 # --- Health ---------------------------------------------------------------------------
 # Health probe: sets PROBE_CODE, PROBE_STATUS, PROBE_VERSION and, from 1.3.0 on, the
-# sync gate the answering process resolved (PROBE_GATE true|false, empty when not
-# reported; PROBE_GATE_FLAG, PROBE_GATE_JOURNAL).
+# sync gate the answering process reports (PROBE_GATE: enabled, true|false, empty when not
+# reported; PROBE_GATE_PAUSED: whether it refuses syncs right now; PROBE_GATE_HASH: sha256
+# of the flag and journal paths it watches; the paths themselves are never reported).
 probe() {
   local f body
   f="$(mktemp)"
@@ -559,28 +610,104 @@ probe() {
   if command -v jq >/dev/null 2>&1; then
     PROBE_STATUS="$(printf '%s' "$body" | jq -rs 'last | if type == "object" then (.status // empty) else empty end' 2>/dev/null | head -n 1 || true)"
     PROBE_VERSION="$(printf '%s' "$body" | jq -rs 'last | if type == "object" then (.version // empty | tostring) else empty end' 2>/dev/null | head -n 1 || true)"
-    PROBE_GATE="$(printf '%s' "$body" | jq -rs 'last | if type == "object" and (.syncGate | type) == "object" then (.syncGate.enabled | tostring) else empty end' 2>/dev/null | head -n 1 || true)"
-    PROBE_GATE_FLAG="$(printf '%s' "$body" | jq -rs 'last | if type == "object" and (.syncGate | type) == "object" then (.syncGate.flag // "" | tostring) else empty end' 2>/dev/null | head -n 1 || true)"
-    PROBE_GATE_JOURNAL="$(printf '%s' "$body" | jq -rs 'last | if type == "object" and (.syncGate | type) == "object" then (.syncGate.journal // "" | tostring) else empty end' 2>/dev/null | head -n 1 || true)"
+    local g='last | if type == "object" and (.syncGate | type) == "object" then .syncGate'
+    PROBE_GATE="$(printf '%s' "$body" | jq -rs "$g | (.enabled | if type == \"boolean\" then tostring else \"\" end) else empty end" 2>/dev/null | head -n 1 || true)"
+    PROBE_GATE_PAUSED="$(printf '%s' "$body" | jq -rs "$g | (.paused | if type == \"boolean\" then tostring else \"\" end) else empty end" 2>/dev/null | head -n 1 || true)"
+    PROBE_GATE_HASH="$(printf '%s' "$body" | jq -rs "$g | (.pathsSha256 | if type == \"string\" then . else \"\" end) else empty end" 2>/dev/null | head -n 1 || true)"
   else
     PROBE_STATUS="$(printf '%s' "$body" | sed -n 's/^[^"]*"status"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' | head -n 1)"
     PROBE_VERSION="$(printf '%s' "$body" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9A-Za-z.+-]*\)".*/\1/p' | head -n 1)"
     local gate
     gate="$(printf '%s' "$body" | sed -n 's/.*"syncGate"[[:space:]]*:[[:space:]]*{\([^}]*\)}.*/\1/p' | head -n 1)"
     PROBE_GATE="$(printf '%s' "$gate" | sed -n 's/.*"enabled"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p')"
-    PROBE_GATE_FLAG="$(printf '%s' "$gate" | sed -n 's/.*"flag"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-    PROBE_GATE_JOURNAL="$(printf '%s' "$gate" | sed -n 's/.*"journal"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+    PROBE_GATE_PAUSED="$(printf '%s' "$gate" | sed -n 's/.*"paused"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p')"
+    PROBE_GATE_HASH="$(printf '%s' "$gate" | sed -n 's/.*"pathsSha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]*\)".*/\1/p')"
   fi
 }
-# The answering app pauses syncs on our flag and journal. GATE_REASON says why not.
+# sha256 of "<flag>\n<journal>", as the app computes it (src/lib/sync-pause.ts).
+gate_paths_hash() { printf '%s\n%s' "$1" "$2" | sha256sum | cut -c 1-64; }
+GATE_HASH="$(gate_paths_hash "$SYNC_PAUSE_FILE" "$JOURNAL")"
+# The answering app pauses syncs on our flag and journal (the hash of its paths is ours)
+# and, with $1 = paused, refuses syncs right now. GATE_REASON says why not.
 gate_matches() {
   GATE_REASON=""
   if [[ -z "$PROBE_GATE" ]]; then
     GATE_REASON="${HEALTH_URL} reports no sync gate (syncGate)"
   elif [[ "$PROBE_GATE" != true ]]; then
     GATE_REASON="the app's sync gate is off (SYNC_PAUSE_FILE is not set in its environment)"
-  elif [[ "$PROBE_GATE_FLAG" != "$SYNC_PAUSE_FILE" || "$PROBE_GATE_JOURNAL" != "$JOURNAL" ]]; then
-    GATE_REASON="the app's sync gate watches flag '${PROBE_GATE_FLAG}' and journal '${PROBE_GATE_JOURNAL}', not ${SYNC_PAUSE_FILE} and ${JOURNAL}"
+  elif [[ "$PROBE_GATE_HASH" != "$GATE_HASH" ]]; then
+    GATE_REASON="the app's sync gate watches other paths than ${SYNC_PAUSE_FILE} and ${JOURNAL} (pathsSha256 '${PROBE_GATE_HASH}', expected ${GATE_HASH})"
+  elif [[ "${1:-}" == paused && "$PROBE_GATE_PAUSED" != true ]]; then
+    GATE_REASON="the app reports its sync gate as not paused (paused=${PROBE_GATE_PAUSED:-missing}) while the switch journal exists"
+  fi
+  [[ -z "$GATE_REASON" ]]
+}
+# The sync gate the NEXT start of the app gets from its unit, as systemd builds the
+# environment: Environment= (unit and drop-ins, as loaded, later wins), then each
+# EnvironmentFile= in order (later wins; parsed with parse_kv, as .env is), then
+# UnsetEnvironment=; the journal defaults as in the app. It fails closed: an environment
+# file line that names SYNC_PAUSE_FILE or SYNC_PAUSE_JOURNAL but is not a plain KEY=VALUE
+# assignment (which systemd might read differently), an unreadable environment file, or a
+# quoted Environment= entry for them counts as "not our gate". Used by the preflight and
+# right before the new release is started: a release must never start with a gate that
+# is off or watches other paths, since it would take syncs that a rollback then loses.
+# GATE_REASON says why not.
+env_file_gate() { # FILE: "F<SYNC_PAUSE_FILE>" and "J<SYNC_PAUSE_JOURNAL>" lines (parse_kv sets the keys it reads: locals)
+  local SYNC_PAUSE_FILE="" SYNC_PAUSE_JOURNAL=""
+  parse_kv "$1" 0 SYNC_PAUSE_FILE SYNC_PAUSE_JOURNAL
+  printf 'F%s\nJ%s\n' "$SYNC_PAUSE_FILE" "$SYNC_PAUSE_JOURNAL"
+}
+unit_gate_matches() {
+  local -a kvs=()
+  local kv f line flag="" journal="" odd=""
+  GATE_REASON=""
+  read -ra kvs <<<"$(svc show -p Environment --value "$SERVICE" 2>/dev/null)"
+  for kv in ${kvs[@]+"${kvs[@]}"}; do
+    case "$kv" in
+      SYNC_PAUSE_FILE=*) flag="${kv#*=}" ;;
+      SYNC_PAUSE_JOURNAL=*) journal="${kv#*=}" ;;
+      *SYNC_PAUSE_FILE=* | *SYNC_PAUSE_JOURNAL=*) odd="a quoted Environment= entry ($kv)" ;;
+    esac
+  done
+  while IFS= read -r f; do
+    f="${f%% (ignore_errors=*}"
+    [[ -n "$f" ]] || continue
+    if [[ "$f" != /* ]]; then
+      odd="EnvironmentFile '$f' (not an absolute path)"
+      continue
+    fi
+    [[ -e "$f" ]] || continue # a missing optional file sets nothing
+    if [[ ! -r "$f" ]]; then
+      odd="EnvironmentFile $f cannot be read"
+      continue
+    fi
+    if grep -Ev '^[[:space:]]*(#|;|$)' -- "$f" | grep -E 'SYNC_PAUSE_(FILE|JOURNAL)' |
+      grep -Eqv '^[[:space:]]*(export[[:space:]]+)?SYNC_PAUSE_(FILE|JOURNAL)='; then
+      odd="a line in $f names SYNC_PAUSE_FILE or SYNC_PAUSE_JOURNAL but is not a plain KEY=VALUE assignment"
+    fi
+    while IFS= read -r line; do
+      case "$line" in
+        F?*) flag="${line#F}" ;;
+        J?*) journal="${line#J}" ;;
+      esac
+    done < <(env_file_gate "$f")
+  done < <(svc show -p EnvironmentFiles --value "$SERVICE" 2>/dev/null)
+  read -ra kvs <<<"$(svc show -p UnsetEnvironment --value "$SERVICE" 2>/dev/null)"
+  for kv in ${kvs[@]+"${kvs[@]}"}; do
+    case "$kv" in
+      SYNC_PAUSE_FILE | "SYNC_PAUSE_FILE=$flag") flag="" ;;
+      SYNC_PAUSE_JOURNAL | "SYNC_PAUSE_JOURNAL=$journal") journal="" ;;
+    esac
+  done
+  flag="$(printf '%s' "$flag" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  journal="$(printf '%s' "$journal" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  [[ -n "$flag" && -z "$journal" ]] && journal="$(dirname -- "$flag")/switch-in-progress"
+  if [[ -n "$odd" ]]; then
+    GATE_REASON="the environment $SERVICE starts with cannot be checked: $odd"
+  elif [[ -z "$flag" ]]; then
+    GATE_REASON="$SERVICE would start with its sync gate off (SYNC_PAUSE_FILE is not set in its environment)"
+  elif [[ "$flag" != "$SYNC_PAUSE_FILE" || "$journal" != "$JOURNAL" ]]; then
+    GATE_REASON="$SERVICE would start with its sync gate on flag '$flag' and journal '$journal', not $SYNC_PAUSE_FILE and $JOURNAL"
   fi
   [[ -z "$GATE_REASON" ]]
 }
@@ -604,21 +731,54 @@ version_matches() {
   fi
 }
 
+# Restart watch: the unit's MainPID and NRestarts as systemd reports them right after the
+# start (start_app). Restart= brings a crashed release back within RestartSec, possibly
+# between two probes; any change before the release counts as verified means it crashed
+# (or was restarted) and fails the verification.
+START_MAINPID="" START_NRESTARTS=""
+unit_pid_restarts() { # prints "MAINPID NRESTARTS"; 1 when systemd does not report both
+  local pid nr
+  pid="$(svc show -p MainPID --value "$SERVICE" 2>/dev/null)" || return 1
+  nr="$(svc show -p NRestarts --value "$SERVICE" 2>/dev/null)" || return 1
+  [[ "$pid" =~ ^[0-9]+$ && "$nr" =~ ^[0-9]+$ ]] || return 1
+  echo "$pid $nr"
+}
+restart_watch_record() {
+  local v
+  START_MAINPID="" START_NRESTARTS=""
+  v="$(unit_pid_restarts)" || return 0
+  START_MAINPID="${v% *}" START_NRESTARTS="${v#* }"
+}
+restart_watch_ok() { # sets VERIFY_REASON when the app restarted since the start
+  local v
+  if [[ -z "$START_MAINPID" ]] || ! v="$(unit_pid_restarts)"; then
+    VERIFY_REASON="could not read MainPID and NRestarts of $SERVICE from systemd (needed to see a crash restart)"
+    return 1
+  fi
+  if [[ "$v" != "$START_MAINPID $START_NRESTARTS" ]]; then
+    VERIFY_REASON="$SERVICE restarted while it was being verified (MainPID ${START_MAINPID} -> ${v% *}, NRestarts ${START_NRESTARTS} -> ${v#* }): it crashed or was restarted"
+    return 1
+  fi
+}
+
 # Verify release $1: a healthy answer within VERIFY_TIMEOUT, then VERIFY_PROBES healthy
-# answers in a row, VERIFY_PROBE_INTERVAL apart (a crash loop fails it). With $2 = gate
-# (the release an update switches to, from 1.3.0 on) every answer must also report the
-# sync gate on our flag and journal. VERIFY_REASON says why on failure.
+# answers in a row, VERIFY_PROBE_INTERVAL apart, all from the process start_app started
+# (no crash restart in between: restart watch). With $2 = gate (the release an update
+# switches to, from 1.3.0 on) every answer must also report the sync gate on our flag and
+# journal, paused. VERIFY_REASON says why on failure.
 verify_release() {
   local tag="$1" gate=0 deadline n
   if [[ "${2:-}" == gate ]] && ver_ge "$tag" "$FIRST_VERSIONED_TAG"; then gate=1; fi
   deadline=$((SECONDS + VERIFY_TIMEOUT))
   VERIFY_REASON=""
+  [[ -n "$START_MAINPID" ]] || restart_watch_record
   while :; do
     touch_flags
     probe
+    restart_watch_ok || return 1
     if probe_healthy; then
       version_matches "$tag" || return 1
-      if ((gate)) && ! gate_matches; then
+      if ((gate)) && ! gate_matches paused; then
         VERIFY_REASON="$GATE_REASON: syncs are not paused"
         return 1
       fi
@@ -637,17 +797,20 @@ verify_release() {
     touch_flags
     probe
     n=$((n + 1))
+    restart_watch_ok || return 1
     if ! probe_healthy; then
       VERIFY_REASON="health probe $n/$VERIFY_PROBES failed after a healthy answer ($(probe_desc)): not staying up"
       return 1
     fi
     version_matches "$tag" || return 1
-    if ((gate)) && ! gate_matches; then
+    if ((gate)) && ! gate_matches paused; then
       VERIFY_REASON="$GATE_REASON: syncs are not paused"
       return 1
     fi
     log "health: probe $n/$VERIFY_PROBES: $(probe_desc)"
   done
+  # Once more after the last probe: still the process that was started.
+  restart_watch_ok || return 1
   return 0
 }
 
@@ -656,16 +819,18 @@ verify_release() {
 # start through only when:
 #   (a) there is no journal; or
 #   (b) the permit names a live process, by PID and start time (field 22 of
-#       /proc/PID/stat), that is auto-update.sh: the run holding the deploy lock, which
-#       wrote it; or
+#       /proc/PID/stat), with $OPS_BIN/auto-update.sh as one exact argument of its
+#       command line: the run holding the deploy lock, which wrote it; or
 #   (c) the permit is a hold permit (HELD_JOURNAL_SHA256) and the journal's sha256 is
 #       still that value: the updater stopped deliberately and left the app running.
 # Anything else, including an unreadable shared/state, skips the start. Only the run
 # holding the lock writes the permit: before its starts (start_app), and when it resumes
 # a journal (it takes over a permit left by a hold). It stays while that run owns the
-# switch, so the unit's Restart= works during verification; stop_service and
-# journal_clear remove it, and so does the exit, unless the run leaves a hold with the
-# app running: then it becomes a hold permit for that exact journal state. A run that
+# switch (a crash restart during a verification fails it: see "Restart watch");
+# stop_service removes it (and writes it again when the stop fails, the app still
+# running), journal_clear once the journal's removal is on disk, and so does the exit,
+# unless the run leaves a hold with the app running: then it becomes a hold permit for
+# that exact journal state (hold_prepare), so crash restarts keep working. A run that
 # dies unexpectedly leaves a permit whose process is gone: nothing starts the app (not a
 # crash restart, not a boot) until a run resolves the journal. /run is empty after a
 # reboot. Dry runs and runs waiting for the lock never write or remove it.
@@ -693,45 +858,79 @@ permit_remove() { # only the permit this process wrote
   PERMIT_OWNED=0
 }
 app_running() { [[ "$(svc is-active "$SERVICE" 2>/dev/null)" =~ ^(active|activating|reloading)$ ]]; }
+# A hold with the app running: a hold permit for the journal exactly as it is now, so the
+# unit's Restart= keeps working (not across a reboot). 1 when there is nothing to hold for
+# or it cannot be written.
+HOLD_PERMIT=0
+permit_hold() {
+  local h tmp="$START_FLAG.tmp-$$"
+  [[ "$DRY_RUN" == 0 && -e "$JOURNAL" ]] && app_running || return 1
+  h="$(sha256sum -- "$JOURNAL" 2>/dev/null | cut -c 1-64)"
+  if [[ "$h" =~ ^[0-9a-f]{64}$ ]] && {
+    mkdir -p -- "$(dirname -- "$START_FLAG")" &&
+      printf 'PID=\nSTART=\nTO=%s\nPHASE=%s\nHELD_JOURNAL_SHA256=%s\nWRITTEN=%s\n' "$J_TO" "$J_PHASE" "$h" "$(date '+%F %T %z')" >"$tmp" &&
+      chmod 644 -- "$tmp" && mv -f -- "$tmp" "$START_FLAG"
+  } 2>/dev/null; then
+    HOLD_PERMIT=1 PERMIT_OWNED=0
+    log "held with $SERVICE running: $START_FLAG lets the unit restart it after a crash while the journal stays as it is"
+    return 0
+  fi
+  rm -f -- "$tmp" 2>/dev/null || true
+  log "WARNING: could not write the hold permit $START_FLAG"
+  return 1
+}
 # shellcheck disable=SC2317 # called from the EXIT trap
 permit_on_exit() {
+  if [[ "$HOLD_EXIT" == 1 && "$HOLD_PERMIT" == 1 ]]; then return 0; fi
   permit_mine || return 0
-  if [[ "$HOLD_EXIT" == 1 && -e "$JOURNAL" ]] && app_running; then
-    local h tmp="$START_FLAG.tmp-$$"
-    h="$(sha256sum -- "$JOURNAL" 2>/dev/null | cut -c 1-64)"
-    if [[ "$h" =~ ^[0-9a-f]{64}$ ]] && {
-      printf 'PID=\nSTART=\nTO=%s\nPHASE=%s\nHELD_JOURNAL_SHA256=%s\nWRITTEN=%s\n' "$J_TO" "$J_PHASE" "$h" "$(date '+%F %T %z')" >"$tmp" &&
-        chmod 644 -- "$tmp" && mv -f -- "$tmp" "$START_FLAG"
-    } 2>/dev/null; then
-      log "held with $SERVICE running: $START_FLAG lets the unit restart it after a crash while the journal stays as it is"
-      return 0
-    fi
-    rm -f -- "$tmp" 2>/dev/null || true
-  fi
+  if [[ "$HOLD_EXIT" == 1 ]] && permit_hold; then return 0; fi
   permit_remove
 }
-# What a hold means for the app, for the alerts.
-hold_app_note() {
-  if app_running; then
-    echo "${SERVICE} is left running; systemd restarts it after a crash while the journal stays as it is, but not after a reboot (it then stays down until --resume)"
+# Before a hold's alert: the hold permit when the app is left running, and HOLD_NOTE, what
+# the hold means for the app (said as it is: a permit that could not be written means no
+# crash restart).
+hold_prepare() {
+  if [[ ! -e "$JOURNAL" ]]; then
+    # The journal is gone (its removal could not be flushed): nothing gates the app.
+    if app_running; then HOLD_NOTE="${SERVICE} is left running"; else HOLD_NOTE="${SERVICE} is left stopped"; fi
+  elif app_running; then
+    if permit_hold; then
+      HOLD_NOTE="${SERVICE} is left running; systemd restarts it after a crash while the journal stays as it is, but not after a reboot (it then stays down until --resume)"
+    else
+      HOLD_NOTE="${SERVICE} is left running, but the hold permit ${START_FLAG} could not be written: after a crash or a reboot it stays down until --resume"
+    fi
   else
-    echo "${SERVICE} is left stopped; nothing starts it (not a manual start, not a reboot) until --resume"
+    HOLD_NOTE="${SERVICE} is left stopped; nothing starts it (not a manual start, not a reboot) until --resume"
   fi
 }
 
-# Stop the service and confirm it is no longer active. The permit goes first.
+journal_note() { # for the alerts: is the journal there (and syncs paused)?
+  if [[ -e "$JOURNAL" ]]; then
+    echo "The journal ${JOURNAL} is kept (syncs stay paused while it exists)."
+  else
+    echo "The journal ${JOURNAL} was removed, but the removal may not be on disk: after a power cut it may come back (and the boot-time resume would act on it again)."
+  fi
+}
+
+# Stop the service and confirm it is no longer active. The permit goes first; when the
+# stop fails (the app may still run) it is written again, so a crash restart is not
+# blocked while the caller retries or holds (a hold turns it into a hold permit).
 stop_service() {
   permit_remove
-  svc stop "$SERVICE" || return 1
-  if svc is-active --quiet "$SERVICE"; then return 1; fi
-  return 0
+  if svc stop "$SERVICE" && ! svc is-active --quiet "$SERVICE"; then return 0; fi
+  log "WARNING: could not stop $SERVICE (or it is still active)"
+  permit_write || true
+  return 1
 }
 # Start the service with this run's permit (see above). A start the unit's ExecCondition=
 # skipped also returns 0: the unit must be active (or restarting) afterwards, or the start
-# failed. Health is judged by the verification that follows.
+# failed. Health is judged by the verification that follows, which also watches MainPID
+# and NRestarts as recorded here (restart watch).
 start_app() {
+  START_MAINPID="" START_NRESTARTS=""
   permit_write || log "WARNING: the unit's ExecCondition= may skip this start"
   svc start "$SERVICE" || return 1
+  restart_watch_record
   if ! app_running; then
     log "ERROR: $SERVICE is not active after systemctl start (skipped by its ExecCondition=, or it failed at once)"
     return 1
@@ -900,7 +1099,8 @@ finish_exit() { # $1 exit code: leave the switch deliberately
 hold_switch() { # REASON
   log "ERROR: $1; leaving the switch where it is"
   clear_flag
-  send "[${ALERT_NAME}] URGENT: update ${FROM} → ${TO} stopped half way: $1. current -> $(release_of "$CURRENT_LINK"); $(hold_app_note). Syncs stay paused while ${JOURNAL} exists. Fix the cause (disk full?), then run: sudo ${OPS_BIN}/auto-update.sh --resume. Log: $(log_tail 8)" \
+  hold_prepare
+  send "[${ALERT_NAME}] URGENT: update ${FROM} → ${TO} stopped half way: $1. current -> $(release_of "$CURRENT_LINK"); ${HOLD_NOTE}. Syncs stay paused while ${JOURNAL} exists. Fix the cause (disk full?), then run: sudo ${OPS_BIN}/auto-update.sh --resume. Log: $(log_tail 8)" \
     "Price checker update on hold" "rotating_light" "urgent"
   finish_exit 2
 }
@@ -923,23 +1123,24 @@ abort_before_switch() {
     hold_switch "$1 (current already points at $TO)"
   fi
   log "ERROR: $1"
-  if [[ "$RESUMING" == 0 ]]; then
-    as_app rm -f -- "$PRE_COPY" "$PRE_COPY-journal" "$PRE_COPY-wal" "$PRE_COPY-shm" 2>/dev/null || true
-  fi
   local note="restarted on ${FROM}" rc=1
   stop_service || log "WARNING: could not stop $SERVICE"
-  if ! point_link "$CURRENT_LINK" "$FROM"; then
-    note="could NOT point current back at ${FROM}"
+  # current back on FROM, on disk, before the journal can go: otherwise a power cut could
+  # bring back a link to TO with no journal, and TO would start unverified at boot.
+  point_link "$CURRENT_LINK" "$FROM" || hold_switch "$1; then: $POINT_REASON"
+  start_app || true
+  if ! verify_release "$FROM"; then
+    note="restarted on ${FROM} but NOT healthy: ${VERIFY_REASON}"
     rc=2
-  else
-    start_app || true
-    if ! verify_release "$FROM"; then
-      note="restarted on ${FROM} but NOT healthy: ${VERIFY_REASON}"
-      rc=2
-    fi
   fi
   sync_pause_clear
-  journal_clear
+  if ! journal_clear; then
+    note="${note}; ${JOURNAL_CLEAR_REASON}"
+    rc=2
+  elif [[ "$RESUMING" == 0 ]]; then
+    # Only once no journal can refer to it any more.
+    as_app rm -f -- "$PRE_COPY" "$PRE_COPY-journal" "$PRE_COPY-wal" "$PRE_COPY-shm" 2>/dev/null || true
+  fi
   clear_flag
   if ((rc == 2)); then
     send "[${ALERT_NAME}] URGENT: update to ${TO} aborted: $1 (${note}). Needs a human. Log: $(log_tail 8)" \
@@ -983,6 +1184,8 @@ snapshot_db() {
 }
 
 update_switch() { # fresh update: everything built and checked
+  # The build took a while: the unit's environment is checked again before anything stops.
+  unit_gate_matches || preflight_fail sync-gate-switch "$GATE_REASON; syncs would not be paused while $TO is verified (set SYNC_PAUSE_FILE=$SYNC_PAUSE_FILE in the unit, see deploy/price-checker.service.example, and leave it and SYNC_PAUSE_JOURNAL out of .env); $RELEASES/$TO is built but was not switched to"
   J_KIND=update J_FROM="$FROM" J_TO="$TO" J_SHA="$SHA" J_PRE_COPY="$PRE_COPY" J_PRE_SIZE="" J_PRE_SHA256=""
   J_PRE_SCHEMA="" J_STAGED="" J_ASIDE="" J_REASON=""
   set_flag "$FROM -> $TO"
@@ -1008,12 +1211,20 @@ update_switch() { # fresh update: everything built and checked
   # Journalled before the link moves: a crash in between is finished forwards.
   journal_write switched || phase_write_failed switched
   log "switching current: $FROM -> $TO"
-  point_link "$CURRENT_LINK" "$TO" || abort_before_switch "could not repoint $CURRENT_LINK"
+  point_link "$CURRENT_LINK" "$TO" || abort_before_switch "$POINT_REASON"
   crash_point linked
   start_and_verify
 }
 
 start_and_verify() { # current is on TO, the service is stopped
+  # Never start TO with a sync gate that is off or watches other paths (the unit's
+  # environment may have changed since the preflight): it would take syncs a rollback loses.
+  if ! unit_gate_matches; then
+    J_REASON="not started: $GATE_REASON"
+    log "ERROR: $TO $J_REASON"
+    rollback_update
+    return 0
+  fi
   if (($(phase_rank "$J_PHASE") < $(phase_rank started))); then
     journal_write started || phase_write_failed started
   fi
@@ -1051,7 +1262,7 @@ commit_update() {
   failed_tag_remove "$TO"
   sync_pause_clear
   crash_point unpaused
-  journal_clear
+  journal_clear || hold_switch "$JOURNAL_CLEAR_REASON ($TO is committed and running)"
   clear_flag
   SWITCH_ACTIVE=0
   alert_reset
@@ -1068,7 +1279,8 @@ rollback_fail() {
     db_note="the database was NOT restored (live files untouched or moved to ${J_ASIDE:-?})"
   fi
   clear_flag # let health-alert.sh report the outage from now on
-  send "[${ALERT_NAME}] URGENT: update to ${TO} failed (${J_REASON}) and the rollback to ${FROM} failed: $1; ${db_note}; $(hold_app_note). The journal ${JOURNAL} is kept (syncs stay paused): fix the cause, then run: sudo ${OPS_BIN}/auto-update.sh --rollback (resumes the rollback). Log: $(log_tail 10)" \
+  hold_prepare
+  send "[${ALERT_NAME}] URGENT: update to ${TO} failed (${J_REASON}) and the rollback to ${FROM} failed: $1; ${db_note}; ${HOLD_NOTE}. $(journal_note) Fix the cause, then run: sudo ${OPS_BIN}/auto-update.sh --rollback (resumes the rollback). Log: $(log_tail 10)" \
     "Price checker rollback FAILED" "rotating_light" "urgent"
   finish_exit 2
 }
@@ -1199,7 +1411,7 @@ rollback_update() { # roll TO back to FROM; resumable from any rollback phase
   if (($(phase_rank "$J_PHASE") < $(phase_rank rb-stopped))); then
     journal_write rb-stopped || rollback_fail "could not write the switch journal (phase rb-stopped; app left stopped)"
   fi
-  point_link "$CURRENT_LINK" "$FROM" || rollback_fail "could not repoint $CURRENT_LINK to $FROM"
+  point_link "$CURRENT_LINK" "$FROM" || rollback_fail "$POINT_REASON"
   if (($(phase_rank "$J_PHASE") < $(phase_rank rb-switched))); then
     journal_write rb-switched || rollback_fail "could not write the switch journal (phase rb-switched; app left stopped)"
   fi
@@ -1217,7 +1429,7 @@ rollback_update() { # roll TO back to FROM; resumable from any rollback phase
   # Recovered. Bookkeeping now, and never fatal.
   failed_tag_add "$TO"
   sync_pause_clear
-  journal_clear
+  journal_clear || rollback_fail "$JOURNAL_CLEAR_REASON (the rollback itself finished: $FROM runs on the restored database)"
   clear_flag
   SWITCH_ACTIVE=0
   log "rolled back to $FROM"
@@ -1233,9 +1445,9 @@ manual_rollback_finish() {
   local how="by hand"
   if ! stop_service; then
     sync_pause_clear
-    journal_clear
+    journal_clear || true
     clear_flag
-    send "[${ALERT_NAME}] URGENT: rollback ${FROM} → ${TO}: could not stop ${SERVICE} (current -> $(release_of "$CURRENT_LINK")). Needs a human." \
+    send "[${ALERT_NAME}] URGENT: rollback ${FROM} → ${TO}: could not stop ${SERVICE} (current -> $(release_of "$CURRENT_LINK"))${JOURNAL_CLEAR_REASON:+; $JOURNAL_CLEAR_REASON}. Needs a human." \
       "Price checker rollback FAILED" "rotating_light" "urgent"
     log "ERROR: could not stop $SERVICE; current -> $(release_of "$CURRENT_LINK")"
     finish_exit 2
@@ -1244,9 +1456,9 @@ manual_rollback_finish() {
   if ! point_link "$CURRENT_LINK" "$TO"; then
     start_app || true
     sync_pause_clear
-    journal_clear
+    journal_clear || true
     clear_flag
-    send "[${ALERT_NAME}] URGENT: rollback ${FROM} → ${TO}: could not repoint ${CURRENT_LINK}; restarted on $(release_of "$CURRENT_LINK"). Needs a human." \
+    send "[${ALERT_NAME}] URGENT: rollback ${FROM} → ${TO}: ${POINT_REASON}; restarted on $(release_of "$CURRENT_LINK")${JOURNAL_CLEAR_REASON:+; $JOURNAL_CLEAR_REASON}. Needs a human." \
       "Price checker rollback FAILED" "rotating_light" "urgent"
     finish_exit 2
   fi
@@ -1257,12 +1469,20 @@ manual_rollback_finish() {
     # Kept: the journal (and with it the sync pause) until a rerun gets TO healthy.
     log "ERROR: $TO is not healthy after the rollback: $VERIFY_REASON; the journal $JOURNAL is kept"
     clear_flag
-    send "[${ALERT_NAME}] URGENT: rollback ${how} ${FROM} → ${TO} is not healthy (${VERIFY_REASON}); $(hold_app_note). Syncs stay paused while ${JOURNAL} exists. Fix the cause, then run: sudo ${OPS_BIN}/auto-update.sh --resume" \
+    hold_prepare
+    send "[${ALERT_NAME}] URGENT: rollback ${how} ${FROM} → ${TO} is not healthy (${VERIFY_REASON}); ${HOLD_NOTE}. Syncs stay paused while ${JOURNAL} exists. Fix the cause, then run: sudo ${OPS_BIN}/auto-update.sh --resume" \
       "Price checker rollback FAILED" "rotating_light" "urgent"
     finish_exit 2
   fi
   sync_pause_clear
-  journal_clear
+  if ! journal_clear; then
+    log "ERROR: rolled back ${how} to $TO, but: $JOURNAL_CLEAR_REASON"
+    clear_flag
+    hold_prepare
+    send "[${ALERT_NAME}] URGENT: rolled back ${how} ${FROM} → ${TO} (healthy), but: ${JOURNAL_CLEAR_REASON}. ${HOLD_NOTE}. $(journal_note) Fix the cause (disk?), then run: sudo ${OPS_BIN}/auto-update.sh --resume" \
+      "Price checker rollback on hold" "rotating_light" "urgent"
+    finish_exit 2
+  fi
   clear_flag
   SWITCH_ACTIVE=0
   send "[${ALERT_NAME}] Rolled back ${how}: ${FROM} → ${TO}. ${FROM} is skipped by nightly updates until it is removed from ${FAILED_TAGS_FILE}." \
@@ -1273,6 +1493,7 @@ manual_rollback_finish() {
 # A journal was resolved despite configuration errors: now report them and fail (exit 1).
 exit_config_errors() {
   ((${#CONFIG_ERRORS[@]})) || return 0
+  RESOLVED_EXIT=1
   log "ERROR: configuration error: $(printf '%s; ' "${CONFIG_ERRORS[@]}" | sed 's/; $//') (the interrupted switch was resolved first)"
   exit 1
 }
@@ -1287,6 +1508,12 @@ resume_verified() { # forward | back
     return 0
   fi
   START_OK=1
+  if ! unit_gate_matches; then
+    J_REASON="$TO was verified before the interruption but is not started again: $GATE_REASON"
+    log "ERROR: $J_REASON"
+    rollback_update
+    return 0
+  fi
   { stop_service && point_link "$CURRENT_LINK" "$TO" && start_app; } || START_OK=0
   if ((START_OK)) && verify_release "$TO" gate; then
     commit_update
@@ -1308,7 +1535,7 @@ resume_committed() {
   stop_service || hold_switch "could not stop $SERVICE to restart the committed $TO"
   if [[ "$cur" != "$TO" ]]; then
     log "current -> ${cur:-nothing}, not the committed $TO: pointing it back at $TO"
-    point_link "$CURRENT_LINK" "$TO" || hold_switch "could not point $CURRENT_LINK back at the committed $TO"
+    point_link "$CURRENT_LINK" "$TO" || hold_switch "could not point $CURRENT_LINK back at the committed $TO: $POINT_REASON"
   fi
   start_app || hold_switch "systemctl start $SERVICE failed on the committed $TO"
   verify_release "$TO" || hold_switch "the committed $TO is not healthy ($VERIFY_REASON); a committed release is never rolled back automatically"
@@ -1371,7 +1598,7 @@ resume_journal() {
       J_REASON="could not stop $SERVICE while resuming"
       rollback_update
     elif ! point_link "$CURRENT_LINK" "$TO"; then
-      J_REASON="could not point $CURRENT_LINK at $TO while resuming"
+      J_REASON="while resuming: $POINT_REASON"
       rollback_update
     else
       start_and_verify
@@ -1470,6 +1697,8 @@ if [[ -e "$JOURNAL" ]]; then
     exit_config_errors
     exit 0
   fi
+  # Rolled back in full (reported as such): exit 1, but not a failed resume.
+  [[ "$UPDATE_RESULT" != rolledback ]] || RESOLVED_EXIT=1
   exit 1
 fi
 ((${#CONFIG_ERRORS[@]} == 0)) || die "configuration error: $(printf '%s; ' "${CONFIG_ERRORS[@]}" | sed 's/; $//')"
@@ -1643,37 +1872,6 @@ if [[ "$AUTO_UPDATE" == "notify" ]]; then
 fi
 
 # --- Preflight -----------------------------------------------------------------------
-# A running release before 1.3.0 does not report its sync gate: the unit's effective
-# SYNC_PAUSE_FILE and SYNC_PAUSE_JOURNAL instead, from Environment= and then each
-# EnvironmentFile= (later wins, as in systemd), resolved as the app does.
-env_file_gate() { # FILE: "F<SYNC_PAUSE_FILE>" and "J<SYNC_PAUSE_JOURNAL>" lines (parse_kv sets the keys it reads: locals)
-  local SYNC_PAUSE_FILE="" SYNC_PAUSE_JOURNAL=""
-  parse_kv "$1" 0 SYNC_PAUSE_FILE SYNC_PAUSE_JOURNAL
-  printf 'F%s\nJ%s\n' "$SYNC_PAUSE_FILE" "$SYNC_PAUSE_JOURNAL"
-}
-unit_gate_matches() {
-  local kv f line flag="" journal=""
-  for kv in $(svc show -p Environment --value "$SERVICE" 2>/dev/null); do
-    case "$kv" in SYNC_PAUSE_FILE=*) flag="${kv#*=}" ;; SYNC_PAUSE_JOURNAL=*) journal="${kv#*=}" ;; esac
-  done
-  while IFS= read -r f; do
-    f="${f%% (ignore_errors=*}"
-    [[ "$f" == /* && -r "$f" ]] || continue
-    while IFS= read -r line; do
-      case "$line" in
-        F?*) flag="${line#F}" ;;
-        J?*) journal="${line#J}" ;;
-      esac
-    done < <(env_file_gate "$f")
-  done < <(svc show -p EnvironmentFiles --value "$SERVICE" 2>/dev/null)
-  flag="$(printf '%s' "$flag" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-  journal="$(printf '%s' "$journal" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-  [[ -n "$flag" && -z "$journal" ]] && journal="$(dirname -- "$flag")/switch-in-progress"
-  PROBE_GATE=false PROBE_GATE_FLAG="$flag" PROBE_GATE_JOURNAL="$journal"
-  [[ -z "$flag" ]] || PROBE_GATE=true
-  gate_matches || GATE_REASON="$GATE_REASON (read from the settings of $SERVICE: the running $FROM does not report its gate)"
-  [[ -z "$GATE_REASON" ]]
-}
 preflight_fail() { # KEY MESSAGE
   log "ERROR: preflight: $2"
   [[ "$DRY_RUN" == 1 ]] && exit 1
@@ -1723,9 +1921,20 @@ clear_build_user_jobs() {
     if [[ -f "$d/$BUILD_USER" || -L "$d/$BUILD_USER" ]]; then rm -f -- "$d/$BUILD_USER" || true; fi
     if [[ -e "$d/$BUILD_USER" || -L "$d/$BUILD_USER" ]]; then JOBS_LEFT="${JOBS_LEFT:+$JOBS_LEFT and }its crontab ($d/$BUILD_USER)"; fi
   done
+  # at: only a listing that succeeded counts, before and after the removal; a failed atq
+  # (spool unreadable, broken install) proves nothing and fails the build.
   if command -v atq >/dev/null 2>&1; then
-    for j in $(atq 2>/dev/null | awk -v u="$BUILD_USER" '$NF == u {print $1}'); do atrm "$j" 2>/dev/null || true; done
-    if [[ -n "$(atq 2>/dev/null | awk -v u="$BUILD_USER" '$NF == u')" ]]; then JOBS_LEFT="${JOBS_LEFT:+$JOBS_LEFT and }its at jobs"; fi
+    local listing
+    if ! listing="$(atq 2>/dev/null)"; then
+      JOBS_LEFT="${JOBS_LEFT:+$JOBS_LEFT and }possibly at jobs (atq failed, so they could not be listed)"
+    else
+      for j in $(printf '%s\n' "$listing" | awk -v u="$BUILD_USER" '$NF == u {print $1}'); do atrm "$j" 2>/dev/null || true; done
+      if ! listing="$(atq 2>/dev/null)"; then
+        JOBS_LEFT="${JOBS_LEFT:+$JOBS_LEFT and }possibly at jobs (atq failed after the removal)"
+      elif [[ -n "$(printf '%s\n' "$listing" | awk -v u="$BUILD_USER" '$NF == u')" ]]; then
+        JOBS_LEFT="${JOBS_LEFT:+$JOBS_LEFT and }its at jobs"
+      fi
+    fi
   fi
   [[ -z "$JOBS_LEFT" ]]
 }
@@ -1757,12 +1966,27 @@ if command -v at >/dev/null 2>&1 && sched_permits "$BUILD_USER" "$AT_ALLOW" "$AT
 fi
 # The boot-time resume unit and the app's start gate come as a pair: without the gate a
 # boot starts a release mid-switch, without the resume unit nothing resolves the switch.
-svc is-enabled --quiet "$RESUME_UNIT.service" ||
-  preflight_fail units "$RESUME_UNIT.service is not enabled (sudo systemctl enable $RESUME_UNIT; see deploy/$RESUME_UNIT.service.example)"
-exec_cond="$(svc show -p ExecCondition --value "$SERVICE" 2>/dev/null || true)"
-if [[ "$exec_cond" != *"$JOURNAL"* || "$exec_cond" != *"$START_FLAG"* ]]; then
-  preflight_fail units "the ExecCondition= of $SERVICE does not check $JOURNAL and $START_FLAG (see deploy/price-checker.service.example)"
+# The resume unit must be enabled for boot, persistently: "enabled" with its link in
+# multi-user.target.wants (not enabled-runtime, static, linked, ...).
+resume_state="$(svc is-enabled "$RESUME_UNIT.service" 2>/dev/null | head -n 1 || true)"
+if [[ "$resume_state" != enabled || ! -L "$SYSTEMD_DIR/multi-user.target.wants/$RESUME_UNIT.service" ]]; then
+  preflight_fail units "$RESUME_UNIT.service is not enabled for boot (systemctl is-enabled: ${resume_state:-unknown}; $SYSTEMD_DIR/multi-user.target.wants/$RESUME_UNIT.service $([[ -L "$SYSTEMD_DIR/multi-user.target.wants/$RESUME_UNIT.service" ]] && echo exists || echo 'is missing')): sudo systemctl enable $RESUME_UNIT; see deploy/$RESUME_UNIT.service.example"
 fi
+# The app's start gate as systemd runs it (ExecConditionEx shows the flags): one entry that
+# runs as root ("+", flags=privileged) and is this updater's gate: its version mark, the
+# journal, the permit, this updater's path and the hold check.
+start_gate_ok() {
+  local entry flags
+  while IFS= read -r entry; do
+    [[ "$entry" == *"$START_GATE_MARK"* && "$entry" == *"$JOURNAL"* && "$entry" == *"$START_FLAG"* &&
+      "$entry" == *"$OPS_BIN/auto-update.sh"* && "$entry" == *HELD_JOURNAL_SHA256* ]] || continue
+    flags="$(printf '%s\n' "$entry" | sed -n 's/.* ; flags=\([^ ;]*\) ; .*/\1/p')"
+    [[ "|$flags|" == *"|privileged|"* ]] && return 0
+  done < <(svc show -p ExecConditionEx --value "$SERVICE" 2>/dev/null | sed 's/{ path=/\n{ path=/g')
+  return 1
+}
+start_gate_ok ||
+  preflight_fail units "the app unit $SERVICE has no current start gate: an ExecCondition= run as root (\"+\") with ${START_GATE_MARK%;} that checks $JOURNAL, $START_FLAG and $OPS_BIN/auto-update.sh (see deploy/price-checker.service.example; an older gate must be replaced, then systemctl daemon-reload)"
 if [[ "$DRY_RUN" == 0 ]]; then
   # Leftovers of an interrupted build, and a stale copy of the target (neither current nor
   # previous): removed before the disk check, which would count them.
@@ -1815,15 +2039,15 @@ check_space() { # WITH_BUILD; sets SPACE_LOG, and SPACE_REASON on failure
 check_space 1 || preflight_fail disk "$SPACE_REASON"
 probe
 probe_healthy || preflight_fail unhealthy "the app is not healthy before the update ($(probe_desc))"
-# The sync pause must be in force, as the running app resolved it (Environment= and
-# EnvironmentFile= alike): it reports the gate in /api/health from 1.3.0 on. A release
-# before 1.3.0 reports none; then the unit's effective settings are read instead (and the
-# new release's own report is required while it is verified).
+# The sync pause must be in force: in the running app, as it resolved it (it reports the
+# gate in /api/health from 1.3.0 on; a release before 1.3.0 reports none), and in the
+# environment the unit gives the next start (checked again right before the new release
+# starts; its own report, paused, is required while it is verified).
+GATE_FIX="set SYNC_PAUSE_FILE=$SYNC_PAUSE_FILE in the unit, see deploy/price-checker.service.example, and leave it and SYNC_PAUSE_JOURNAL out of .env"
 if ver_ge "$FROM" "$FIRST_VERSIONED_TAG" || [[ -n "$PROBE_GATE" ]]; then
-  gate_matches || preflight_fail sync-gate "$GATE_REASON; syncs would not be paused during the switch (set SYNC_PAUSE_FILE=$SYNC_PAUSE_FILE in the unit, see deploy/price-checker.service.example, and leave it and SYNC_PAUSE_JOURNAL out of .env)"
-else
-  unit_gate_matches || preflight_fail sync-gate "$GATE_REASON; syncs would not be paused during the switch (set SYNC_PAUSE_FILE=$SYNC_PAUSE_FILE in the unit, see deploy/price-checker.service.example, and leave it and SYNC_PAUSE_JOURNAL out of .env)"
+  gate_matches || preflight_fail sync-gate "$GATE_REASON; syncs would not be paused during the switch ($GATE_FIX)"
 fi
+unit_gate_matches || preflight_fail sync-gate "$GATE_REASON; syncs would not be paused during the switch ($GATE_FIX)"
 log "preflight ok:${SPACE_LOG} health ${PROBE_STATUS}, sync gate on $SYNC_PAUSE_FILE"
 
 if [[ "$DRY_RUN" == 1 ]]; then

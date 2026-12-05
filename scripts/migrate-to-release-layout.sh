@@ -336,7 +336,9 @@ done
 GATE_LINE="$(awk '/^ExecCondition=/ {f = 1} f {print; if ($0 !~ /\\$/) exit}' "$DEPLOY_DIR/price-checker.service.example" |
   sed -e "s|/opt/pricechecker|$APP_BASE|g" -e "s|/run/price-checker/updater-start|$UPDATER_START_FLAG|g")"
 [[ "$GATE_LINE" == ExecCondition=+/bin/sh* && "$GATE_LINE" == *"$APP_BASE/shared/state/switch-in-progress"* &&
-  "$GATE_LINE" == *"$UPDATER_START_FLAG"* ]] || die "no usable ExecCondition= in $DEPLOY_DIR/price-checker.service.example"
+  "$GATE_LINE" == *"$UPDATER_START_FLAG"* && "$GATE_LINE" == *"$APP_BASE/bin/auto-update.sh"* &&
+  "$GATE_LINE" == *HELD_JOURNAL_SHA256* && "$GATE_LINE" == *price-checker-start-gate-v* ]] ||
+  die "no usable ExecCondition= in $DEPLOY_DIR/price-checker.service.example"
 wd="$(systemctl show -p WorkingDirectory --value "$SERVICE")"
 [[ "$wd" == "$APP_BASE" ]] || die "$SERVICE runs in '$wd', expected $APP_BASE"
 for u in "$SERVICE" "$BACKUP_UNIT" "$HEALTH_UNIT"; do
@@ -612,9 +614,20 @@ clear_build_user_jobs() {
     if [[ -f "$d/$BUILD_USER" || -L "$d/$BUILD_USER" ]]; then rm -f -- "$d/$BUILD_USER" || true; fi
     if [[ -e "$d/$BUILD_USER" || -L "$d/$BUILD_USER" ]]; then JOBS_LEFT="${JOBS_LEFT:+$JOBS_LEFT and }its crontab ($d/$BUILD_USER)"; fi
   done
+  # at: only a listing that succeeded counts, before and after the removal; a failed atq
+  # (spool unreadable, broken install) proves nothing and fails the build.
   if command -v atq >/dev/null 2>&1; then
-    for j in $(atq 2>/dev/null | awk -v u="$BUILD_USER" '$NF == u {print $1}'); do atrm "$j" 2>/dev/null || true; done
-    if [[ -n "$(atq 2>/dev/null | awk -v u="$BUILD_USER" '$NF == u')" ]]; then JOBS_LEFT="${JOBS_LEFT:+$JOBS_LEFT and }its at jobs"; fi
+    local listing
+    if ! listing="$(atq 2>/dev/null)"; then
+      JOBS_LEFT="${JOBS_LEFT:+$JOBS_LEFT and }possibly at jobs (atq failed, so they could not be listed)"
+    else
+      for j in $(printf '%s\n' "$listing" | awk -v u="$BUILD_USER" '$NF == u {print $1}'); do atrm "$j" 2>/dev/null || true; done
+      if ! listing="$(atq 2>/dev/null)"; then
+        JOBS_LEFT="${JOBS_LEFT:+$JOBS_LEFT and }possibly at jobs (atq failed after the removal)"
+      elif [[ -n "$(printf '%s\n' "$listing" | awk -v u="$BUILD_USER" '$NF == u')" ]]; then
+        JOBS_LEFT="${JOBS_LEFT:+$JOBS_LEFT and }its at jobs"
+      fi
+    fi
   fi
   [[ -z "$JOBS_LEFT" ]]
 }

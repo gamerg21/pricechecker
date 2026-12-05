@@ -37,22 +37,26 @@ EnvironmentFile=-/opt/pricechecker/shared/.env
 # Start gate (runs as root: "+"). While the release switch journal exists, a start goes
 # through only with the updater's start permit /run/price-checker/updater-start:
 #   - no journal: start;
-#   - the permit names a live auto-update.sh process (PID and start time): the run that
-#     holds the deploy lock and owns the switch (this is what lets Restart= work while
-#     it verifies a release);
+#   - the permit names a live process (PID and start time) that has
+#     /opt/pricechecker/bin/auto-update.sh as one exact argument of its command line: the
+#     run that holds the deploy lock and owns the switch (it starts the app; a crash
+#     restart while it verifies a release fails that release);
 #   - the permit is a hold permit and the journal is byte for byte the one it was written
 #     for: the updater stopped deliberately and left the app running (crash restarts);
 #   - otherwise (a boot, a manual start, the updater died mid-switch), or when
 #     shared/state cannot be read: skipped (not failed).
 # /run is empty after a reboot, so a boot never starts a release mid-switch;
 # price-checker-update-resume.service resolves the switch and starts the app itself.
-# scripts/auto-update.sh refuses to update unless this line checks its journal and permit.
-ExecCondition=+/bin/sh -c 's=/opt/pricechecker/shared/state; j=/opt/pricechecker/shared/state/switch-in-progress; \
-  p=/run/price-checker/updater-start; ls "$$s" >/dev/null 2>&1 || exit 1; [ -e "$$j" ] || [ -L "$$j" ] || exit 0; \
+# scripts/auto-update.sh refuses to update unless this exact gate is in force: run as root
+# ("+"), with its version mark (g=price-checker-start-gate-v2), the journal, the permit,
+# the updater's path and the hold check. Change only the paths.
+ExecCondition=+/bin/sh -c 'g=price-checker-start-gate-v2; s=/opt/pricechecker/shared/state; \
+  j=/opt/pricechecker/shared/state/switch-in-progress; p=/run/price-checker/updater-start; \
+  u=/opt/pricechecker/bin/auto-update.sh; ls "$$s" >/dev/null 2>&1 || exit 1; [ -e "$$j" ] || [ -L "$$j" ] || exit 0; \
   [ -f "$$p" ] || exit 1; pid=$$(sed -n "s/^PID=//p" "$$p"); st=$$(sed -n "s/^START=//p" "$$p"); \
   case "$$pid" in ""|*[!0-9]*) ;; *) [ -n "$$st" ] && \
   [ "$$(sed -n "s/.*) //p" /proc/$$pid/stat 2>/dev/null | cut -d " " -f 20)" = "$$st" ] && \
-  grep -qa auto-update.sh /proc/$$pid/cmdline 2>/dev/null && exit 0 ;; esac; \
+  grep -qzxF -- "$$u" /proc/$$pid/cmdline 2>/dev/null && exit 0 ;; esac; \
   h=$$(sed -n "s/^HELD_JOURNAL_SHA256=//p" "$$p"); \
   [ -n "$$h" ] && [ "$$(sha256sum <"$$j" | cut -c 1-64)" = "$$h" ] && exit 0; exit 1'
 ExecStart=/usr/bin/npm run start --prefix /opt/pricechecker/current
