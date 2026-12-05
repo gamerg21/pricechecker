@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.3.0 - 2026-12-05
+
+Safe, fully automatic nightly updates for the on-prem VM.
+
+### Added
+- **Release-directory layout.** Each release lives in `/opt/pricechecker/releases/<tag>` (checkout, `node_modules` and build); `current` and `previous` link to the running release and the one before it. State that must survive updates is in `/opt/pricechecker/shared/`: `.env`, `data/` (the database), `public/` (the kiosk logo), `pre-update/` (database copies). A root-owned mirror of the repository (`repo.git`) and root-owned copies of the ops scripts (`bin/`) let the root updater run only root-owned code; builds and database work run as the app user.
+- `scripts/migrate-to-release-layout.sh`: one-time, idempotent conversion of a single-checkout install, with `--dry-run`. It refuses on anything unexpected (not on a release tag, local changes, unit running elsewhere, `.env` setting `SQLITE_PATH`/`KIOSK_LOGO_PATH`, low disk, unhealthy app, running backup), builds the first release from the current tag while the app runs, then stops the app, copies the database (with `-wal`/`-shm`), `.env`, logo and `.ssh` into `shared/`, renames the old checkout aside (never deletes it), adds systemd drop-ins for the app, backup and health-alert units, starts the app and checks health. A failed health check undoes the switch automatically. It prints a rollback recipe.
+- `scripts/auto-update.sh` with `deploy/price-checker-auto-update.{service,timer}.example` (nightly at 03:30 plus up to 10 minutes, no catch-up at boot). `AUTO_UPDATE=on|notify|off` (default `off`) and `AUTO_UPDATE_PIN` in `shared/.env`. It takes an exclusive `flock` (shared with the backup unit), picks the highest stable `vX.Y.Z` tag above the running one that is reachable from `main`, checks tools, disk and health, builds `releases/<tag>.tmp` as the app user with `SQLITE_PATH` on a throwaway database, pauses alerts, stops the app, copies the database with `VACUUM INTO` (+ `quick_check`), switches `current` atomically, starts the app and verifies `/api/health` for up to 3 minutes (HTTP 200, `ok`/`degraded`, matching version). On failure it switches back, moves the failed version's database files aside (never deleted), restores the copy, verifies again and notifies; if that fails too it sends an urgent alert. Rolled-back tags are skipped until `--retry-failed` or a newer tag. Keeps 3 releases (always current and previous) and 3 database copies. Also `--dry-run` (changes nothing; fetches into a throwaway repository) and `--rollback` (code back to `previous`, abandoned tag skipped from then on). Messages go through the same webhook/ntfy settings as the health alerts.
+- `scripts/lib/notify.sh`: the webhook/ntfy sending code, now shared by `health-alert.sh` and `auto-update.sh` (URL and token still passed to curl on stdin; newline/CR refused).
+- `scripts/health-alert.sh` skips its check, leaving its state untouched, while the maintenance flag `/run/price-checker/maintenance` is fresh (`MAINTENANCE_FLAG`; stale after `MAINTENANCE_MAX_AGE_MIN`, default 30 minutes). Otherwise its behaviour is unchanged.
+- `KIOSK_LOGO_PATH`: where the uploaded kiosk logo is stored (default `public/kiosk-screensaver.png`, as before). The kiosk and the settings page load it from the new `/api/kiosk-logo`, which reads the file on each request (served with its real content type), so a first upload no longer needs a restart to show. `scripts/backup-db.sh` copies the logo from `KIOSK_LOGO_PATH` too.
+- `/api/health` reports the running `version`.
+- Docs: "Automatic updates and release layout" (§10 of docs/on-prem-deployment.md): layout, one-time migration, how updates work, settings, logs, pausing, updating now, pinning, manual rollback, and a "Releasing" note for maintainers (a `vX.Y.Z` tag on `main` ships that night).
+
+### Changed
+- The example units in `deploy/` use the release layout: the app runs from `/opt/pricechecker/current` with `SQLITE_PATH` and `KIOSK_LOGO_PATH` in `shared/`; the backup and health-alert units run the root-owned scripts in `/opt/pricechecker/bin`, read `shared/.env`, and the backup waits on the deploy lock (`flock -w 2700`, `TimeoutStartSec=75min`).
+- Backup, restore and rollback paths in docs/on-prem-deployment.md now point at `shared/`; the restore holds the deploy lock for its whole root shell.
+- `APP_VERSION` moved to `src/lib/version.ts`.
+
+### Notes
+- No schema change and no migration.
+- Single-checkout installs keep working unchanged (`KIOSK_LOGO_PATH` defaults to the old location). To get automatic updates, run the migration once (docs/on-prem-deployment.md §10); the first release it creates is the tag the checkout is on, and the first update then brings it to 1.3.0.
+- Previous release: `v1.2.1`
+
 ## 1.2.1 - 2026-12-05
 
 Fixes from a review of 1.2.0.
