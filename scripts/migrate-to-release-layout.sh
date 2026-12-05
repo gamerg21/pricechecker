@@ -10,19 +10,23 @@
 #   1. refuses unless everything looks as expected (see "Preflight" below), including a
 #      backup destination (BACKUP_DIR) outside the app directory
 #   2. creates the build user (pricechecker-build: no login, no home, not in the app's
-#      group) and /etc/price-checker/auto-update.conf (repository URL) when missing
+#      group, never root or the app user; listed in /etc/cron.deny and /etc/at.deny) and
+#      /etc/price-checker/auto-update.conf (repository URL) when missing
 #   3. builds the first release from the commit the checkout is on, as the build user,
 #      in a staging directory next to it, while the app keeps running (throwaway
 #      SQLITE_PATH, per-build npm cache, timeout). The build user cannot read the live
 #      checkout (its "other" permissions are removed) or the new shared/. Before root
-#      touches the result: no build-user process may be left, the tree is made
-#      root-owned, and no path root writes to may be a symlink (else it refuses).
+#      touches the result: no build-user process may be left, ACLs are stripped, no file
+#      may have a second hard link, the tree is made root-owned, and no path root writes
+#      to may be a symlink (else it refuses). Needs fs.protected_hardlinks=1 and setfacl.
 #   4. pauses the backup and health-alert timers and syncs (shared/state/sync-paused),
 #      stops the app, copies the database (with -wal/-shm), .env and the kiosk logo into
 #      shared/, renames the old checkout to /opt/pricechecker.pre-release-<stamp> and the
 #      staging directory to /opt/pricechecker
 #   5. adds systemd drop-ins (…service.d/10-release-layout.conf) that point the app, backup
-#      and health-alert units at the new paths, installs price-checker-auto-update.service
+#      and health-alert units at the new paths (the app's also keeps it from starting while
+#      a release switch journal exists, unless the updater starts it: ExecCondition=),
+#      installs price-checker-auto-update.service
 #      and price-checker-update-resume.service (enabled: finishes an interrupted release
 #      switch at boot) from deploy/ unless they exist, and starts the app
 #   6. checks /api/health (a healthy answer, then VERIFY_PROBES in a row). Any failure from
@@ -42,7 +46,8 @@
 # AUTO_UPDATE_REPO_URL, default the public GitHub URL, is the repository used],
 # HEALTH_URL [http://127.0.0.1:3100/api/health], VERIFY_TIMEOUT [180], VERIFY_PROBES [3],
 # VERIFY_PROBE_INTERVAL [20], BUILD_TIMEOUT [2700], MAINTENANCE_FLAG
-# [/run/price-checker/maintenance], BUILD_PATH [system PATH].
+# [/run/price-checker/maintenance], UPDATER_START_FLAG [/run/price-checker/updater-start],
+# CRON_DENY [/etc/cron.deny], AT_DENY [/etc/at.deny], BUILD_PATH [system PATH].
 set -euo pipefail
 umask 022
 
@@ -80,6 +85,9 @@ VERIFY_PROBES="${VERIFY_PROBES:-3}"
 VERIFY_PROBE_INTERVAL="${VERIFY_PROBE_INTERVAL:-20}"
 BUILD_TIMEOUT="${BUILD_TIMEOUT:-2700}"
 MAINTENANCE_FLAG="${MAINTENANCE_FLAG:-/run/price-checker/maintenance}"
+UPDATER_START_FLAG="${UPDATER_START_FLAG:-/run/price-checker/updater-start}"
+CRON_DENY="${CRON_DENY:-/etc/cron.deny}"
+AT_DENY="${AT_DENY:-/etc/at.deny}"
 BUILD_PATH="${BUILD_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
 DEFAULT_REPO_URL="https://github.com/gamerg21/pricechecker.git"
 FIRST_VERSIONED_TAG="v1.3.0"
@@ -104,7 +112,7 @@ APP_GROUP="$(id -gn "$APP_USER")"
 
 as_app() { runuser -u "$APP_USER" -- "$@"; }
 chown_root() { [[ "$NONROOT_TEST" == 1 ]] || chown "$@"; }
-exists() { [[ -e "$1" || -L "$1" ]]; }
+exists() { if [[ -e "$1" || -L "$1" ]]; then return 0; fi; return 1; }
 dropin() { echo "$SYSTEMD_DIR/$1.service.d/$DROPIN_NAME"; }
 unit_exists() { systemctl cat "$1.service" >/dev/null 2>&1; }
 # Tests only: fail (or get a signal: MIGRATE_TEST_SIGNAL=TERM|HUP|INT) at a named point,
@@ -117,7 +125,7 @@ fail_point() {
   esac
   die "test failure at $1"
 }
-ver_ge() { [[ "$1" == "$2" || "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]; }
+ver_ge() { if [[ "$1" == "$2" || "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]; then return 0; fi; return 1; }
 
 # KEY=VALUE file parsed (never executed): sets the listed keys. Later lines win.
 parse_kv() {
@@ -146,10 +154,16 @@ probe() {
   probe_status="$(printf '%s' "$body" | sed -n 's/^[^"]*"status"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' | head -n 1)"
   probe_version="$(printf '%s' "$body" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9A-Za-z.+-]*\)".*/\1/p' | head -n 1)"
 }
-healthy() { [[ "$probe_code" == 200 && "$probe_status" =~ ^(ok|degraded)$ ]]; }
+healthy() { if [[ "$probe_code" == 200 && "$probe_status" =~ ^(ok|degraded)$ ]]; then return 0; fi; return 1; }
+# Called from the EXIT trap (undo): every function on that path returns an explicit 0/1.
+# A bare `return` in a trap handler returns the status from before the trap (130 after
+# Ctrl-C), not the last test's.
 version_ok() { # $1: tag the answer must come from, or empty for "any"
   [[ -z "$1" ]] && return 0
-  if [[ -n "$probe_version" ]]; then [[ "$probe_version" == "${1#v}" ]]; return; fi
+  if [[ -n "$probe_version" ]]; then
+    if [[ "$probe_version" == "${1#v}" ]]; then return 0; fi
+    return 1
+  fi
   if ver_ge "$1" "$FIRST_VERSIONED_TAG"; then return 1; fi
   return 0
 }
@@ -230,9 +244,11 @@ fi
 
 # --- Preflight -------------------------------------------------------------------------
 log "checking $APP_BASE"
-for tool in git sqlite3 curl flock runuser systemctl du df stat install timeout tar; do
-  command -v "$tool" >/dev/null 2>&1 || die "required tool missing: $tool"
+for tool in git sqlite3 curl flock runuser systemctl du df stat install timeout tar setfacl sysctl find; do
+  command -v "$tool" >/dev/null 2>&1 || die "required tool missing: $tool (setfacl: package acl)"
 done
+[[ "$(sysctl -n fs.protected_hardlinks 2>/dev/null)" == 1 ]] ||
+  die "fs.protected_hardlinks is not 1 (set it: sysctl -w fs.protected_hardlinks=1, and in /etc/sysctl.d/)"
 NPM_BIN="$(as_app env PATH="$BUILD_PATH" sh -c 'command -v npm')" || die "npm is not on the PATH for $APP_USER"
 as_app env PATH="$BUILD_PATH" sh -c 'command -v node && command -v sqlite3' >/dev/null ||
   die "node or sqlite3 is not on the PATH for $APP_USER"
@@ -252,8 +268,10 @@ fi
 
 # The build user: separate from the app user, never in the app's group.
 if id "$BUILD_USER" >/dev/null 2>&1; then
+  [[ "$(id -u "$BUILD_USER")" != 0 ]] || die "BUILD_USER $BUILD_USER is root (uid 0)"
   if [[ "$NONROOT_TEST" != 1 ]]; then
-    [[ "$BUILD_USER" != "$APP_USER" ]] || die "BUILD_USER must not be the app user"
+    [[ "$BUILD_USER" != "$APP_USER" && "$(id -u "$BUILD_USER")" != "$(id -u "$APP_USER")" ]] ||
+      die "BUILD_USER must not be the app user"
     id -nG "$BUILD_USER" | tr ' ' '\n' | grep -qxF -- "$APP_GROUP" &&
       die "$BUILD_USER is in group $APP_GROUP; it must not be (it could read shared/)"
   fi
@@ -372,6 +390,7 @@ done
 log "ok: $APP_BASE is on $TAG ($HEAD_COMMIT), health $probe_status, ${avail_kb} KiB free (need ~${need_kb})"
 log "plan:"
 ((NEED_BUILD_USER)) && log "  create the build user $BUILD_USER (system user, no login, no home)"
+log "  list $BUILD_USER in $CRON_DENY and $AT_DENY (created if missing, contents kept)"
 ((NEED_CONF)) && log "  write $CONF_FILE (AUTO_UPDATE_REPO_URL=$REPO_URL)"
 log "  build $STAGING/releases/$TAG from $REPO_URL as $BUILD_USER (app keeps running)"
 log "  pause ${TIMERS[*]:-no timers} and syncs; stop $SERVICE; copy data/price-checker.db*, .env$([[ -f "$LOGO_SRC" ]] && echo ' and public/kiosk-screensaver.png') into shared/"
@@ -409,7 +428,6 @@ our_unit_files() { # drop-ins and units this run wrote (they carry its stamp)
 # shellcheck disable=SC2317 # called from the EXIT trap
 undo() {
   set +e
-  trap '' INT TERM HUP # one undo, not interrupted by a second Ctrl-C
   log "ERROR: undoing the migration (failed in phase $PHASE)"
   local -a ours=()
   local f ok=1
@@ -453,13 +471,14 @@ undo() {
 # shellcheck disable=SC2317 # called from the EXIT trap
 on_exit() {
   local rc=$?
-  [[ -n "$BUILD_WORK" ]] && rm -rf -- "$BUILD_WORK"
-  [[ -n "$BUILD_OUT" ]] && rm -f -- "$BUILD_OUT"
-  ((COMMITTED)) && return
+  trap '' INT TERM HUP # one undo, not interrupted by a second Ctrl-C (set first)
+  if [[ -n "$BUILD_WORK" ]]; then rm -rf -- "$BUILD_WORK"; fi
+  if [[ -n "$BUILD_OUT" ]]; then rm -f -- "$BUILD_OUT"; fi
+  if ((COMMITTED)); then return 0; fi
   if [[ "$PHASE" == none ]]; then
     # Nothing stopped yet; only the checkout's permissions may have been narrowed.
     chmod "$LEGACY_MODE" -- "$APP_BASE" 2>/dev/null || true
-    return
+    return 0
   fi
   UNDO_OK=0
   undo
@@ -478,6 +497,22 @@ if ((NEED_BUILD_USER)); then
   log "created build user $BUILD_USER"
 fi
 BUILD_GROUP="$(id -gn "$BUILD_USER")"
+# No cron or at jobs for the build user: nothing of its may run outside a build.
+deny_build_user() { # FILE: add BUILD_USER to a cron/at deny list, keeping what is there
+  local f="$1"
+  if exists "$f" && { [[ -L "$f" ]] || [[ ! -f "$f" ]]; }; then die "$f is not a regular file"; fi
+  if [[ -f "$f" ]] && grep -qxF -- "$BUILD_USER" "$f"; then return 0; fi
+  if [[ ! -e "$f" ]]; then
+    install -m 644 /dev/null "$f" || die "could not create $f"
+  elif [[ -s "$f" && -n "$(tail -c 1 -- "$f")" ]]; then
+    echo >>"$f" || die "could not write $f"
+  fi
+  printf '%s\n' "$BUILD_USER" >>"$f" || die "could not write $f"
+  log "listed $BUILD_USER in $f"
+  return 0
+}
+deny_build_user "$CRON_DENY"
+deny_build_user "$AT_DENY"
 if ((NEED_CONF)); then
   install -d -m 755 -- "$(dirname -- "$CONF_FILE")"
   printf '%s\n' "# scripts/auto-update.sh settings only root may change. Parsed, never executed." \
@@ -520,7 +555,14 @@ BUILD_WORK="$STAGING/releases/.build-$TAG"
 # Processes of the build user: none may outlive the build, since root works on what it
 # left (the non-root test mode builds as the invoking user and skips this).
 build_user_procs() { [[ "$NONROOT_TEST" != 1 ]] && pgrep -u "$BUILD_USER" >/dev/null 2>&1; }
-stop_build_user() { # SIGKILL every process of the build user; 1 when one survives
+stop_build_user() { # SIGKILL every process of the build user (and drop its cron/at jobs); 1 when one survives
+  local j
+  if [[ "$NONROOT_TEST" != 1 ]]; then
+    crontab -r -u "$BUILD_USER" 2>/dev/null || true
+    if command -v atq >/dev/null 2>&1; then
+      for j in $(atq 2>/dev/null | awk -v u="$BUILD_USER" '$NF == u {print $1}'); do atrm "$j" 2>/dev/null || true; done
+    fi
+  fi
   for _ in $(seq 1 50); do
     build_user_procs || return 0
     pkill -KILL -u "$BUILD_USER" 2>/dev/null || true
@@ -564,6 +606,11 @@ stop_build_user || die "processes of $BUILD_USER survive SIGKILL"
 rm -rf -- "$BUILD_WORK"
 BUILD_WORK=""
 ((build_rc == 0)) || die "the build failed (exit $build_rc); the live app was not touched ($STAGING is left for inspection)"
+# As in scripts/auto-update.sh: the build user's ACLs removed (without following links)
+# and no second hard link to any file, before the recursive chown.
+setfacl -R -P -b -k -- "$REL_TMP" || die "could not remove ACLs from $REL_TMP"
+hardlinked="$(find "$REL_TMP" -xdev ! -type d -links +1 -print -quit 2>/dev/null)" || die "could not scan $REL_TMP"
+[[ -z "$hardlinked" ]] || die "the build left a file with more than one hard link (${hardlinked#"$REL_TMP"/}); the live app was not touched"
 chown_root -hR "root:$APP_GROUP" "$REL_TMP"
 chmod -R u+rwX,g+rX,g-w,o-rwx -- "$REL_TMP"
 real_or_absent() { # PATH d|f: not a symlink; absent, or a directory (d) / regular file (f)
@@ -667,6 +714,10 @@ EnvironmentFile=-$APP_BASE/shared/.env
 Environment=SQLITE_PATH=$APP_BASE/shared/data/price-checker.db
 Environment=KIOSK_LOGO_PATH=$APP_BASE/shared/public/kiosk-screensaver.png
 Environment=SYNC_PAUSE_FILE=$APP_BASE/shared/state/sync-paused
+# While a release switch journal exists only the updater starts the app (it creates
+# $UPDATER_START_FLAG for its own starts; /run is empty after a reboot): no boot or
+# manual start runs a release, possibly the old one, before the switch is resolved.
+ExecCondition=/bin/sh -c 'test ! -e $APP_BASE/shared/state/switch-in-progress || test -e $UPDATER_START_FLAG'
 ExecStart=
 ExecStart=$NPM_BIN run start --prefix $APP_BASE/current"
 for u in ${EXTRA_UNITS[@]+"${EXTRA_UNITS[@]}"}; do

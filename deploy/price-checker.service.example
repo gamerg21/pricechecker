@@ -34,6 +34,12 @@ Environment=KIOSK_LOGO_PATH=/opt/pricechecker/shared/public/kiosk-screensaver.pn
 # under 30 minutes old, POST /api/sync/products answers 503 + Retry-After and writes nothing.
 Environment=SYNC_PAUSE_FILE=/opt/pricechecker/shared/state/sync-paused
 EnvironmentFile=-/opt/pricechecker/shared/.env
+# While a release switch journal exists, only the updater starts the app: it creates
+# /run/price-checker/updater-start for its own starts (and /run is empty after a reboot).
+# A boot or a manual `systemctl start` is skipped (not failed) until the switch is
+# resolved (price-checker-update-resume.service does that at boot and starts the app);
+# otherwise a release, possibly the old one, could run and take syncs mid-switch.
+ExecCondition=/bin/sh -c 'test ! -e /opt/pricechecker/shared/state/switch-in-progress || test -e /run/price-checker/updater-start'
 ExecStart=/usr/bin/npm run start --prefix /opt/pricechecker/current
 Restart=on-failure
 RestartSec=5
