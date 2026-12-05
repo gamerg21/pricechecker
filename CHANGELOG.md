@@ -10,7 +10,7 @@ Fixes from a review of 1.2.0.
 
 ### Changed
 - The barcode-conflict list on `/admin/data-quality` runs its query once per page view: the total comes from `COUNT(*) OVER ()` in the same pass instead of a second run of the CTE and its `json_each`. Results and order are unchanged.
-- The conflict window is capped at the success/info activity retention, since older sync rows are pruned. The page shows the window actually used and notes when it is shorter than the one requested.
+- The conflict window for sync rows (single-record and batch, `/api/sync/products`) is capped at the success/info activity retention, since older sync rows are pruned. CSV-import conflicts are admin audit rows, kept at least 365 days, so they keep the requested window (capped at the audit retention). The page notes which window applied to which source when either is shorter than the one requested.
 
 ### Notes
 - Docs: next to the 9 MB CSV upload limit, a full catalog export of about 41k items measured about 5.4 MB.

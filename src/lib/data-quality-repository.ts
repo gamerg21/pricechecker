@@ -1,6 +1,7 @@
 /**
  * Read-only queries behind /admin/data-quality. Every list is capped or paginated.
  */
+import { adminAuditRetentionDays } from "@/lib/api-activity-repository";
 import db from "@/lib/db";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -11,12 +12,25 @@ function clampLimit(limit: number, max = 200): number {
 
 // --- Barcode conflicts (from the activity log) ---------------------------------
 
+export type ConflictWindows = {
+  /** Window for /api/sync/products rows (single-record and batch): capped at the success/info retention. */
+  syncDays: number;
+  /** Window for /api/admin/upload-csv rows: capped at the admin audit retention (at least 365 days). */
+  csvDays: number;
+};
+
 /**
- * The conflict window, capped at the success/info retention: sync rows older than
- * that are pruned, so a longer window would only scan for rows that are gone.
+ * The conflict window per source. Sync rows have no actor, so rows older than the
+ * success/info retention are pruned and a longer window would only scan for rows that
+ * are gone. CSV-import rows carry the admin actor and are kept at least
+ * ADMIN_AUDIT_MIN_RETENTION_DAYS, so they keep the requested window up to that.
  */
-export function clampConflictWindowDays(requestedDays: number, successRetentionDays: number): number {
-  return Math.max(1, Math.min(requestedDays, successRetentionDays));
+export function conflictWindowDays(
+  requestedDays: number,
+  retention: { successDays: number; errorDays: number },
+): ConflictWindows {
+  const clamp = (cap: number) => Math.max(1, Math.min(requestedDays, cap));
+  return { syncDays: clamp(retention.successDays), csvDays: clamp(adminAuditRetentionDays(retention)) };
 }
 
 export type BarcodeConflictGroup = {
@@ -35,23 +49,30 @@ export type BarcodeConflictGroup = {
 };
 
 /**
- * Barcode conflicts in the window, grouped by barcode, from two sources:
+ * Barcode conflicts in the windows, grouped by barcode, from two sources:
  * - single-record sync rows with outcome barcode_reassigned / merged / skipped_stale.
  *   That WHERE clause repeats idx_api_activity_barcode_conflicts' predicate exactly
  *   so SQLite uses that small partial index;
  * - the `barcodeConflicts` list in the detail of successful batch syncs and CSV
  *   imports, expanded with json_each. These rows are found through
- *   idx_api_activity_route_level_created and the same time bound. Each batch row
- *   stores only the first few conflicts (25 per sync call, 100 per CSV import).
+ *   idx_api_activity_route_level_created. Each batch row stores only the first few
+ *   conflicts (25 per sync call, 100 per CSV import).
+ * Single-record rows and batch sync rows use `syncSinceIso`; CSV-import rows use
+ * `csvSinceIso` (see conflictWindowDays). With equal bounds this is one window.
  */
 export function listBarcodeConflicts(options: {
-  sinceIso: string;
+  syncSinceIso: string;
+  csvSinceIso: string;
   q?: string | null;
   limit: number;
   offset: number;
 }): { groups: BarcodeConflictGroup[]; total: number } {
   const params = {
-    since: options.sinceIso,
+    syncSince: options.syncSinceIso,
+    csvSince: options.csvSinceIso,
+    // The earlier of the two (ISO strings compare in time order): the index range bound
+    // for the batch scan; the per-route bound below narrows sync rows to their window.
+    batchSince: options.csvSinceIso < options.syncSinceIso ? options.csvSinceIso : options.syncSinceIso,
     q: options.q?.trim() || null,
     limit: clampLimit(options.limit),
     offset: Math.max(0, Math.floor(options.offset)),
@@ -62,7 +83,7 @@ export function listBarcodeConflicts(options: {
         CASE WHEN json_valid(detail_json) THEN json_extract(detail_json, '$.displacedId') END AS displaced
       FROM api_activity
       WHERE outcome IN ('barcode_reassigned', 'merged', 'skipped_stale')
-        AND created_at >= @since AND barcode IS NOT NULL
+        AND created_at >= @syncSince AND barcode IS NOT NULL
     ),
     batch AS (
       -- Only object entries: json_extract on a non-JSON scalar would raise and
@@ -76,7 +97,9 @@ export function listBarcodeConflicts(options: {
         -- Invalid JSON becomes '{}' so json_each yields nothing instead of failing.
         json_each(CASE WHEN json_valid(a.detail_json) THEN a.detail_json ELSE '{}' END, '$.barcodeConflicts') j
       WHERE a.route IN ('/api/sync/products', '/api/admin/upload-csv') AND a.level = 'success'
-        AND a.created_at >= @since
+        AND a.created_at >= @batchSince
+        AND (a.route = '/api/admin/upload-csv' OR a.created_at >= @syncSince)
+        AND (a.route = '/api/sync/products' OR a.created_at >= @csvSince)
         AND a.detail_json LIKE '%"barcodeConflicts"%'
         AND j.type = 'object'
     ),

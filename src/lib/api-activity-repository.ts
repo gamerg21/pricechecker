@@ -514,6 +514,14 @@ let pruneScheduled = false;
  */
 export const ADMIN_AUDIT_MIN_RETENTION_DAYS = 365;
 
+/**
+ * How long admin-actor (audit) rows are actually kept: the audit floor, or longer
+ * when either retention setting is longer. pruneApiActivity uses the same bound.
+ */
+export function adminAuditRetentionDays(retention: { successDays: number; errorDays: number }): number {
+  return Math.max(ADMIN_AUDIT_MIN_RETENTION_DAYS, retention.successDays, retention.errorDays);
+}
+
 const deleteNonErrorBatchStmt = db.prepare(`
   DELETE FROM api_activity WHERE rowid IN (
     SELECT rowid FROM api_activity
@@ -553,9 +561,7 @@ export function pruneApiActivity(timeBudgetMs = PRUNE_TIME_BUDGET_MS): PruneResu
   const dayMs = 24 * 60 * 60 * 1000;
   const successCutoff = new Date(started - retention.successDays * dayMs).toISOString();
   const errorCutoff = new Date(started - retention.errorDays * dayMs).toISOString();
-  const auditCutoff = new Date(
-    started - Math.max(ADMIN_AUDIT_MIN_RETENTION_DAYS, retention.successDays, retention.errorDays) * dayMs,
-  ).toISOString();
+  const auditCutoff = new Date(started - adminAuditRetentionDays(retention) * dayMs).toISOString();
 
   let deletedNonError = 0;
   let deletedError = 0;

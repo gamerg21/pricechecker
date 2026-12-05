@@ -2,8 +2,9 @@ import Link from "next/link";
 import { requireAdminSession } from "@/lib/admin-audit";
 import { firstParam, isoDaysAgo, type SearchParamsRecord } from "@/lib/activity-filters";
 import { getActivityRetention, getLastCompareSummary } from "@/lib/app-settings-repository";
+import { adminAuditRetentionDays } from "@/lib/api-activity-repository";
 import {
-  clampConflictWindowDays,
+  conflictWindowDays,
   countPriceChangesSince,
   listBarcodeConflicts,
   listNonPositivePriceProducts,
@@ -144,10 +145,15 @@ export default async function DataQualityPage({
 
   const retention = getActivityRetention();
   const compare = getLastCompareSummary();
-  // Rows older than the success retention are pruned, so don't scan further back.
-  const conflictDays = clampConflictWindowDays(params.cdays, retention.successDays);
+  // Sync rows older than the success retention are pruned, so don't scan further back for
+  // them; CSV-import rows are audit rows and keep the requested window up to the audit floor.
+  const auditDays = adminAuditRetentionDays(retention);
+  const windows = conflictWindowDays(params.cdays, retention);
+  const conflictWindowLabel =
+    windows.syncDays === windows.csvDays ? `${windows.syncDays}d` : `${windows.syncDays}d sync, ${windows.csvDays}d CSV`;
   const conflicts = listBarcodeConflicts({
-    sinceIso: isoDaysAgo(conflictDays),
+    syncSinceIso: isoDaysAgo(windows.syncDays),
+    csvSinceIso: isoDaysAgo(windows.csvDays),
     q: params.cq,
     limit: CONFLICT_PAGE_SIZE,
     offset: (params.cpage - 1) * CONFLICT_PAGE_SIZE,
@@ -181,7 +187,7 @@ export default async function DataQualityPage({
 
         <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
           <Tile
-            label={`Barcode conflicts (${conflictDays}d)`}
+            label={`Barcode conflicts (${conflictWindowLabel})`}
             value={conflicts.total.toLocaleString()}
             hint="UPCs moved between item ids"
             href="#barcode-conflicts"
@@ -267,8 +273,9 @@ export default async function DataQualityPage({
             <p className="text-sm text-slate-600">
               Syncs where a UPC belonged to a different NetSuite item (reassigned, merged, or skipped
               as stale), grouped by UPC. A UPC that keeps flipping between ids is shared in NetSuite
-              and needs fixing there. Built from the activity log, which keeps these rows{" "}
-              {retention.successDays} days. Batch syncs and CSV imports are included, but each request
+              and needs fixing there. Built from the activity log, which keeps sync rows{" "}
+              {retention.successDays} days and CSV-import rows {auditDays} days. Batch syncs and CSV
+              imports are included, but each request
               records only its first 25 (sync) or 100 (CSV) conflicts, so a large batch may show only
               some of them.
             </p>
@@ -296,10 +303,14 @@ export default async function DataQualityPage({
               </button>
             </div>
           </form>
-          {conflictDays !== params.cdays ? (
+          {windows.syncDays !== params.cdays || windows.csvDays !== params.cdays ? (
             <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">
-              Showing the last {conflictDays} days, not {params.cdays}: activity rows are kept{" "}
-              {conflictDays} days, so older conflicts have been pruned.
+              {windows.syncDays !== params.cdays
+                ? `Sync conflicts limited to the last ${windows.syncDays} days (log retention); `
+                : `Sync conflicts cover the requested ${params.cdays} days; `}
+              {windows.csvDays !== params.cdays
+                ? `CSV-import conflicts limited to the last ${windows.csvDays} days (audit retention).`
+                : `CSV-import conflicts cover the requested ${params.cdays} days.`}
             </p>
           ) : null}
           {conflicts.groups.length === 0 ? (
