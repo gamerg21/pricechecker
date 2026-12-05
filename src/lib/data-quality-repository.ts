@@ -11,6 +11,14 @@ function clampLimit(limit: number, max = 200): number {
 
 // --- Barcode conflicts (from the activity log) ---------------------------------
 
+/**
+ * The conflict window, capped at the success/info retention: sync rows older than
+ * that are pruned, so a longer window would only scan for rows that are gone.
+ */
+export function clampConflictWindowDays(requestedDays: number, successRetentionDays: number): number {
+  return Math.max(1, Math.min(requestedDays, successRetentionDays));
+}
+
 export type BarcodeConflictGroup = {
   barcode: string;
   count: number;
@@ -88,11 +96,13 @@ export function listBarcodeConflicts(options: {
       WHERE @q IS NULL OR barcode = @q OR item_id = @q OR displaced = @q
       GROUP BY barcode
     )`;
-  const total = (db.prepare(`${base} SELECT COUNT(*) AS n FROM grouped`).get(params) as { n: number }).n;
+  // One pass: the total rides along on every row (COUNT(*) OVER () is computed over all
+  // groups before LIMIT/OFFSET), so the CTE and its json_each run once per page view.
+  // products.barcode is UNIQUE, so the join can't multiply groups.
   const rows = db
     .prepare(
       `${base}
-      SELECT g.*, p.id AS holder_id, p.name AS holder_name
+      SELECT g.*, p.id AS holder_id, p.name AS holder_name, COUNT(*) OVER () AS total_count
       FROM grouped g LEFT JOIN products p ON p.barcode = g.barcode
       ORDER BY g.last_seen DESC, g.barcode
       LIMIT @limit OFFSET @offset`,
@@ -109,7 +119,15 @@ export function listBarcodeConflicts(options: {
     skipped_stale: number;
     holder_id: string | null;
     holder_name: string | null;
+    total_count: number;
   }[];
+  // A page past the end has no row to carry the total; count separately only then.
+  const total =
+    rows.length > 0
+      ? rows[0].total_count
+      : params.offset > 0
+        ? (db.prepare(`${base} SELECT COUNT(*) AS n FROM grouped`).get(params) as { n: number }).n
+        : 0;
 
   return {
     total,

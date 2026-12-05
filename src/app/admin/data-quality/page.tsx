@@ -3,6 +3,7 @@ import { requireAdminSession } from "@/lib/admin-audit";
 import { firstParam, isoDaysAgo, type SearchParamsRecord } from "@/lib/activity-filters";
 import { getActivityRetention, getLastCompareSummary } from "@/lib/app-settings-repository";
 import {
+  clampConflictWindowDays,
   countPriceChangesSince,
   listBarcodeConflicts,
   listNonPositivePriceProducts,
@@ -143,8 +144,10 @@ export default async function DataQualityPage({
 
   const retention = getActivityRetention();
   const compare = getLastCompareSummary();
+  // Rows older than the success retention are pruned, so don't scan further back.
+  const conflictDays = clampConflictWindowDays(params.cdays, retention.successDays);
   const conflicts = listBarcodeConflicts({
-    sinceIso: isoDaysAgo(params.cdays),
+    sinceIso: isoDaysAgo(conflictDays),
     q: params.cq,
     limit: CONFLICT_PAGE_SIZE,
     offset: (params.cpage - 1) * CONFLICT_PAGE_SIZE,
@@ -178,7 +181,7 @@ export default async function DataQualityPage({
 
         <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
           <Tile
-            label={`Barcode conflicts (${params.cdays}d)`}
+            label={`Barcode conflicts (${conflictDays}d)`}
             value={conflicts.total.toLocaleString()}
             hint="UPCs moved between item ids"
             href="#barcode-conflicts"
@@ -293,6 +296,12 @@ export default async function DataQualityPage({
               </button>
             </div>
           </form>
+          {conflictDays !== params.cdays ? (
+            <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">
+              Showing the last {conflictDays} days, not {params.cdays}: activity rows are kept{" "}
+              {conflictDays} days, so older conflicts have been pruned.
+            </p>
+          ) : null}
           {conflicts.groups.length === 0 ? (
             <p className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
               No barcode conflicts in this window.
