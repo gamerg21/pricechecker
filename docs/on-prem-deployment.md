@@ -37,6 +37,7 @@ Copy [`.env.example`](../.env.example) to `/opt/pricechecker/shared/.env` on the
 | `SYNC_API_KEY` | **Required in production.** Strong secret; sync requests must send `x-sync-key` matching it. If unset, a production server rejects every sync with `503`. |
 | `SQLITE_PATH` | Optional override for DB file (default `./data/price-checker.db` under the app directory). The release-layout unit sets it to `/opt/pricechecker/shared/data/price-checker.db`; leave it out of `.env` there. |
 | `KIOSK_LOGO_PATH` | Where the uploaded kiosk logo is stored (default `./public/kiosk-screensaver.png` under the app directory). The release-layout unit sets it to `/opt/pricechecker/shared/public/kiosk-screensaver.png` so the logo survives updates. |
+| `SYNC_PAUSE_FILE` | Path of the flag file that pauses syncs during a release switch: while it exists and is less than 30 minutes old, `POST /api/sync/products` answers 503 with `Retry-After: 300` and writes nothing. Unset (default): no pause. The release-layout unit sets it to `/opt/pricechecker/shared/state/sync-paused`; leave it out of `.env`. See [Syncs during a switch](#syncs-during-a-switch). |
 | `AUTO_UPDATE` | `on`, `notify` or `off` (default `off`): nightly self-update, see [§10](#10-automatic-updates-and-release-layout). |
 
 ## 3. Proxmox VM (baseline)
@@ -424,7 +425,9 @@ ROLLBACK="${ROLLBACK:-/opt/pricechecker/shared/data/pre-restore-...}"
 
 ## 10. Automatic updates and release layout
 
-From 1.3.0 the VM keeps every release in its own directory and updates itself every night. `scripts/auto-update.sh` builds the newest release tag next to the running one, switches over in about a minute at 03:30, checks health, and switches back (database included) if the new release is not healthy.
+From 1.3.0 the VM keeps every release in its own directory and can update itself every night. `scripts/auto-update.sh` builds the newest release tag next to the running one, switches over at 03:30 (the app is down for about a minute, syncs are paused for a few), checks health, and switches back, database included, if the new release is not healthy. Every step of a switch is journalled, so a run killed half way (power loss, OOM) is finished or undone by the next run.
+
+> **Security model.** Whoever can push a `vX.Y.Z` tag that ends up on `main` runs code as root on every VM with `AUTO_UPDATE=on` (the updater builds and starts what the tag points at). Before turning automatic updates on, protect the GitHub repository: a **tag ruleset** that lets only the maintainers create, update or delete `v*` tags, and **branch protection** on `main` (pull requests with review, no force pushes, no deletion). Optionally require signed tags as well ([Tag signatures](#tag-signatures)).
 
 ### Layout
 
@@ -432,51 +435,68 @@ From 1.3.0 the VM keeps every release in its own directory and updates itself ev
 /opt/pricechecker/                    root:root 755 (also the pricechecker user's home)
   current -> releases/v1.3.0          the release the service runs
   previous -> releases/v1.2.1         the release before it (the rollback target)
-  releases/<tag>/                     checkout + node_modules + build, owned by pricechecker
-  shared/                             root:root 755: state that survives updates
+  releases/                           root:root 755
+    <tag>/                            source + node_modules + build: root:pricechecker,
+                                      read-only for the app (750/640), closed to others;
+                                      only .next/cache (image optimizer) is owned by pricechecker
+  shared/                             root:pricechecker 750: state that survives updates
     .env                              settings, root:pricechecker 640
-    data/price-checker.db             SQLite database (+ -wal/-shm), pricechecker
+    data/price-checker.db             SQLite database (+ -wal/-shm), pricechecker 700
+    data/failed-update-<stamp>-<tag>/ database of a rolled-back update (newest 2 kept)
     public/kiosk-screensaver.png      uploaded kiosk logo (KIOSK_LOGO_PATH), pricechecker
-    pre-update/                       database copies taken just before each update (newest 3)
-    home/                             HOME for builds (npm cache)
+    pre-update/                       database copies taken just before each update (newest 3), pricechecker 700
+    state/switch-in-progress          journal of a release switch in progress (root)
+    state/sync-paused                 present while a switch is in progress: syncs get 503
     deploy.lock                       flock: updates, backups and manual deploys never overlap
-  repo.git/                           root-owned mirror of GitHub (main + tags) the releases come from
+  repo.git/                           root-only (700) mirror of GitHub (main + tags) the releases come from
   bin/                                root-owned copies of auto-update.sh, health-alert.sh,
                                       backup-db.sh and lib/notify.sh, refreshed by each update
   .ssh/                               pricechecker's ssh keys (BACKUP_REMOTE)
+/etc/price-checker/auto-update.conf   root-owned: repository URL, tag signature checks
 /var/lib/price-checker-update/        updater state (root): failed-tags, logs/run-*.log
 /run/price-checker/maintenance        exists only while an update or migration has the app stopped
 ```
 
-The updater runs as root but executes only root-owned code (`bin/`, the `repo.git` mirror); everything that touches the app's files (builds, the database, the logo) runs as `pricechecker`. Each release has `public/kiosk-screensaver.png` linked to `shared/public/` so releases before 1.3.0, which write the logo there, keep working; 1.3.0 reads and writes `KIOSK_LOGO_PATH` and serves the logo at `/api/kiosk-logo`.
+**Users.** The updater runs as root and executes only root-owned code (`bin/`, the `repo.git` mirror). Builds run as a separate system user, **`pricechecker-build`** (no login shell, no home directory, not in the `pricechecker` group), so a build cannot read `shared/` (`.env`, the database, the pre-update copies) or any other release, and cannot change them. The build gets the tag's tree through `git archive` (no `.git` in a release), its own npm cache and a throwaway database, all deleted afterwards. The finished release is then made `root:pricechecker` and read-only; the app (`pricechecker`) can write only `.next/cache` inside it. (With a read-only `.next/cache`, Next.js still serves images but logs `EACCES` and re-optimizes every request.) Database work during a switch (copies, restore) runs as `pricechecker`.
 
-### One-time migration from a single checkout
+Each release has `public/kiosk-screensaver.png` linked to `shared/public/` so releases before 1.3.0, which write the logo there, keep working; 1.3.0 reads and writes `KIOSK_LOGO_PATH` and serves the logo at `/api/kiosk-logo`.
 
-`scripts/migrate-to-release-layout.sh` converts the existing install (`/opt/pricechecker` as a git checkout on a release tag). It refuses to start if anything is unexpected (not on a tag, local changes to tracked files, the unit runs from somewhere else, `.env` sets `SQLITE_PATH` or `KIOSK_LOGO_PATH`, too little disk, the app unhealthy, a backup running). It builds the first release from the tag the checkout is on while the app keeps running, then stops the app, **copies** the database (`-wal`/`-shm` included), `.env`, the logo and `.ssh` into the new layout, renames the old checkout to `/opt/pricechecker.pre-release-<stamp>` (never deleted), adds systemd drop-ins (`/etc/systemd/system/<unit>.service.d/10-release-layout.conf`) that point `price-checker`, `price-checker-backup` and `price-checker-health-alert` at the new paths, starts the app and checks health. If the health check fails it undoes the switch by itself and restarts the old checkout. Downtime is the database copy plus one start. Running it again on a converted install only re-checks it.
+### Rollout: migration, attended first update, then automatic
 
-On the VM:
+Turn this on in three steps, each attended, on a quiet evening. Celigo keeps running; its calls during the short windows below fail and are retried (see [Syncs during a switch](#syncs-during-a-switch)).
+
+**Before you start**
+
+- GitHub: tag ruleset and `main` branch protection as in the security note above.
+- The backup unit must write outside `/opt/pricechecker`: `Environment=BACKUP_DIR=/var/lib/price-checker-backups` as in [deploy/price-checker-backup.service.example](../deploy/price-checker-backup.service.example) (or `BACKUP_DIR` in `.env`). The migration refuses when `BACKUP_DIR` is unset or inside the app directory, because the old checkout is renamed aside and the backups would go with it. Move existing backups there first.
+- Free disk: the migration needs room for a second `node_modules` and build (about 1 GB) and a copy of the database.
+
+**Step 1: migrate (attended).** `scripts/migrate-to-release-layout.sh` converts the existing install (`/opt/pricechecker` as a git checkout on a release tag). It refuses to start if anything is unexpected (not on a tag, local changes to tracked files, the unit runs from somewhere else, `.env` sets `SQLITE_PATH` or `KIOSK_LOGO_PATH`, `BACKUP_DIR` unset or inside the app directory, too little disk, the app unhealthy, a backup running). It creates the build user and `/etc/price-checker/auto-update.conf` (repository URL: the public GitHub `https` URL unless you set another one there first), builds the first release from the commit the checkout is on, as the build user, while the app keeps running, then:
+
+1. pauses the backup and health-alert timers and syncs (`shared/state/sync-paused`), stops the app,
+2. **copies** the database (`-wal`/`-shm` included), `.env`, the logo and `.ssh` into the new layout,
+3. renames the old checkout to `/opt/pricechecker.pre-release-<stamp>` (never deleted),
+4. adds systemd drop-ins (`/etc/systemd/system/<unit>.service.d/10-release-layout.conf`) that point `price-checker`, `price-checker-backup` and `price-checker-health-alert` at the new paths (the app's drop-in also sets `SYNC_PAUSE_FILE`),
+5. starts the app and checks health (a healthy answer, then 3 in a row 20 s apart),
+6. restores the timers and un-pauses syncs.
+
+Any failure from step 1 on (an error, a failed health check, Ctrl-C, a lost SSH session) runs one undo: drop-ins removed, paths renamed back, the old checkout started, timers restored. The app is down for the database copy plus one start (well under a minute for a database of about 550 MB); syncs are paused about a minute longer, until the health checks pass. Running the script again on a converted install only re-checks it.
 
 ```bash
-# 1. Get the release that ships the scripts, outside /opt/pricechecker.
+# Get the release that ships the scripts, outside /opt/pricechecker.
 sudo git clone --depth 1 --branch v1.3.0 https://github.com/<owner>/<repo>.git /root/price-checker-v1.3.0
-# 2. Check (changes nothing). Fix whatever it refuses, then run it for real.
+# Optional: another repository URL (a fork or mirror; must be readable by root without a key).
+#   sudo install -d -m 755 /etc/price-checker
+#   echo 'AUTO_UPDATE_REPO_URL=https://github.com/<owner>/<repo>.git' | sudo tee /etc/price-checker/auto-update.conf
+#   sudo chmod 600 /etc/price-checker/auto-update.conf
+# Check (changes nothing). Fix whatever it refuses, then run it for real.
 sudo /root/price-checker-v1.3.0/scripts/migrate-to-release-layout.sh --dry-run
 sudo /root/price-checker-v1.3.0/scripts/migrate-to-release-layout.sh
-# 3. Turn on automatic updates and install the timer.
-echo 'AUTO_UPDATE=on' | sudo tee -a /opt/pricechecker/shared/.env
-sudo cp /root/price-checker-v1.3.0/deploy/price-checker-auto-update.service.example /etc/systemd/system/price-checker-auto-update.service
-sudo cp /root/price-checker-v1.3.0/deploy/price-checker-auto-update.timer.example   /etc/systemd/system/price-checker-auto-update.timer
-sudo systemctl daemon-reload
-sudo systemctl enable --now price-checker-auto-update.timer
-# 4. The first release is the tag the checkout was on; update to the newest one now
-#    (or let the timer do it tonight).
-sudo /opt/pricechecker/bin/auto-update.sh --dry-run
-sudo systemctl start price-checker-auto-update; journalctl -u price-checker-auto-update -n 50 --no-pager
-# 5. Once you are happy (a few days): remove the old checkout and the clone.
-#    sudo rm -rf /opt/pricechecker.pre-release-<stamp> /root/price-checker-v1.3.0
 ```
 
-The repository URL comes from the checkout's `origin` remote and must be readable by root without a key (an `https://` URL); set `REPO_URL=https://github.com/<owner>/<repo>.git` in front of the command otherwise. The migration prints an undo recipe at the end; in short (as root):
+The release the migration creates is the tag the checkout was on (for example v1.2.1). Releases before 1.3.0 do not have the sync pause, so if the checkout is on v1.2.x, Celigo calls during the migration's health checks are accepted; if the migration then undoes itself, those writes stay in the database of the moved-aside layout (`/opt/pricechecker.failed-release-layout-<stamp>`). Re-run the Celigo flow afterwards in that case. The old (v1.2.x) health-alert script does not know the maintenance flag: a check that was already running when the migration stopped the app can count the app as down, and with `ALERT_CONFIRM_RUNS=1` send one DOWN alert followed by RECOVERED. Ignore that pair.
+
+The migration prints an undo recipe at the end; in short (as root):
 
 ```bash
 systemctl disable --now price-checker-auto-update.timer
@@ -490,23 +510,65 @@ systemctl start price-checker
 
 The old checkout holds the database as it was at the migration. To keep changes made since, move its `data/price-checker.db*` aside and copy `shared/data/price-checker.db*` from the renamed layout over before starting.
 
-**Fresh install** (no existing checkout): install the single-checkout way first (clone a release tag to `/opt/pricechecker`, `npm ci && npm run build`, `.env`, and a unit with `WorkingDirectory=/opt/pricechecker` and `ExecStart=/usr/bin/npm run start --prefix /opt/pricechecker`), then run the migration as above, and install the backup and health-alert units from `deploy/` afterwards (the examples use the release layout). `deploy/price-checker.service.example` shows the app unit the migration ends up with: it leaves your unit in place and adds a drop-in with the same settings.
+**Step 2: first update (attended).** Install the units but leave the timer off, and run the first update by hand while you watch it:
+
+```bash
+sudo cp /root/price-checker-v1.3.0/deploy/price-checker-auto-update.service.example /etc/systemd/system/price-checker-auto-update.service
+sudo cp /root/price-checker-v1.3.0/deploy/price-checker-auto-update.timer.example   /etc/systemd/system/price-checker-auto-update.timer
+sudo systemctl daemon-reload
+sudo AUTO_UPDATE=on /opt/pricechecker/bin/auto-update.sh --dry-run   # what it would do
+sudo AUTO_UPDATE=on /opt/pricechecker/bin/auto-update.sh             # the update itself
+readlink /opt/pricechecker/current; curl -s http://127.0.0.1:3100/api/health
+```
+
+Check the kiosks, the admin pages and the next Celigo run.
+
+**Step 3: turn on automatic updates.**
+
+```bash
+echo 'AUTO_UPDATE=on' | sudo tee -a /opt/pricechecker/shared/.env
+sudo systemctl enable --now price-checker-auto-update.timer
+systemctl list-timers price-checker-auto-update.timer
+```
+
+Once you are happy (a few days), remove the old checkout and the clone: `sudo rm -rf /opt/pricechecker.pre-release-<stamp> /root/price-checker-v1.3.0`.
+
+**Fresh install** (no existing checkout): install the single-checkout way first (clone a release tag to `/opt/pricechecker`, `npm ci && npm run build`, `.env`, and a unit with `WorkingDirectory=/opt/pricechecker` and `ExecStart=/usr/bin/npm run start --prefix /opt/pricechecker`), then follow the three steps above, and install the backup and health-alert units from `deploy/` afterwards (the examples use the release layout). `deploy/price-checker.service.example` shows the app unit the migration ends up with: it leaves your unit in place and adds a drop-in with the same settings.
 
 ### How an automatic update works
 
-`price-checker-auto-update.timer` starts `/opt/pricechecker/bin/auto-update.sh` at 03:30 plus up to 10 minutes, an hour after the backup (02:30 plus up to 15). A missed run (VM off) is not made up at boot. The backup and the updater also take the same lock (`shared/deploy.lock`), so whichever starts second waits.
+`price-checker-auto-update.timer` starts `/opt/pricechecker/bin/auto-update.sh` at 03:30 plus up to 10 minutes, an hour after the backup (02:30 plus up to 15). A missed run (VM off) is not made up at boot. The backup and the updater take the same lock (`shared/deploy.lock`), so whichever starts second waits; the updater reads which release is current only once it holds the lock.
 
-1. Read `AUTO_UPDATE` from `shared/.env` (`off` when unset: nothing happens). Take the lock.
-2. Fetch `main` and the tags into `repo.git`. Pick the highest **stable** tag `vX.Y.Z` above the running release (pre-release tags such as `v1.4.0-rc.1` are ignored), at most `AUTO_UPDATE_PIN`, skipping tags that were rolled back before. Nothing newer: log "up to date" and stop. A tag that is not on `main` is refused.
-3. `AUTO_UPDATE=notify`: send "vX.Y.Z available" once per tag, and stop.
-4. Preflight: required tools, free disk for a release plus a database copy, and a healthy app (HTTP 200, `ok` or `degraded`). Otherwise notify "not started" and stop.
-5. Build: clone the tag into `releases/<tag>.tmp`, run `npm ci && npm run build` as `pricechecker` with a clean environment and `SQLITE_PATH` on a throwaway database (the build opens and migrates whatever it points at), and rename to `releases/<tag>` only if that succeeded. A failed build is deleted and notified; the running app is never touched. It is tried again the next night.
-6. Switch: write the maintenance flag (`health-alert.sh` then skips its checks), stop the app, copy the database with `VACUUM INTO` to `shared/pre-update/` and `quick_check` it, repoint `current` atomically, start the app (it runs any migrations on first start).
-7. Verify: poll `/api/health` for up to 3 minutes. Success needs HTTP 200, status `ok` or `degraded`, and the version the release reports (`version` in the health answer, from 1.3.0) equal to the tag. Then `previous` points at the old release, the ops scripts in `bin/` are refreshed from the new tag, and "Updated vA → vB" is sent.
-8. Roll back on failure: stop the app, point `current` back, move the failed version's `price-checker.db`, `-wal` and `-shm` into `shared/data/failed-update-<stamp>-<tag>/` (never deleted), restore the pre-update copy, start and verify again. The tag goes into `/var/lib/price-checker-update/failed-tags` so later runs skip it. If the old release is not healthy either, an **urgent** "rollback FAILED" alert is sent and the flag removed, so `health-alert.sh` keeps reporting; the rest is left for a human.
-9. Keep 3 releases (always `current` and `previous`) and the newest 3 pre-update copies; delete older ones.
+1. Read `AUTO_UPDATE` from `shared/.env` (`off` when unset: nothing happens, unless an interrupted switch is pending). Take the lock.
+2. **Interrupted switch?** If `shared/state/switch-in-progress` exists, finish it first (see [Crash safety](#crash-safety)), then stop.
+3. Fetch `main` and the tags from `AUTO_UPDATE_REPO_URL` into `repo.git` (5-minute timeout). Pick the highest **stable** tag `vX.Y.Z` above the running release (pre-release tags such as `v1.4.0-rc.1` are ignored), at most `AUTO_UPDATE_PIN`, skipping tags that were rolled back before, tags not on `main` and (when required) unsigned tags; skipped tags are logged once per run. Never a downgrade. Nothing newer: log "up to date" and stop.
+4. `AUTO_UPDATE=notify`: send "vX.Y.Z available" once per tag, and stop.
+5. Preflight: required tools and the build user; `package.json` at the tag has the tag's version (from v1.3.0); free disk on each filesystem involved for the release build plus 2 × (database + WAL) (the pre-update copy and the staging copy for a possible rollback, each counted on its own filesystem); a healthy app. Otherwise notify "not started" and stop.
+6. Build `releases/<tag>.tmp` as `pricechecker-build`: `git archive` of the tag's commit, `npm ci && npm run build` with a clean environment, a per-build npm cache and `SQLITE_PATH` on a throwaway database (the build opens and migrates whatever it points at), killed with its whole process group after `BUILD_TIMEOUT` (45 minutes). Then the release is made read-only and renamed to `releases/<tag>`. A failed build is deleted and notified (once per tag and reason); the running app is never touched, and the build is tried again the next night.
+7. Switch, journalled: pause syncs (`state/sync-paused`) and health alerts (maintenance flag), stop the app, copy the database with `VACUUM INTO` to `shared/pre-update/` and `quick_check` it, repoint `current` atomically, start the app (it runs any migrations on first start).
+8. Verify `/api/health`: a healthy answer within 3 minutes, then 3 consecutive healthy answers 20 s apart. Healthy means HTTP 200, status `ok` or `degraded`, and `version` equal to the tag (required from v1.3.0; older releases report none). Then `previous` points at the old release, syncs resume, the ops scripts in `bin/` are refreshed from the same commit the release was built from, and "Updated vA → vB" is sent.
+9. Roll back on failure: stop the app, point `current` back, copy the pre-update copy into `shared/data/` as a staged file and `quick_check` it (no live file is touched until that succeeded), move the failed version's `price-checker.db`, `-wal` and `-shm` into `shared/data/failed-update-<stamp>-<tag>/`, rename the staged copy into place (same filesystem, instant), start and verify again, resume syncs. The tag goes into `/var/lib/price-checker-update/failed-tags` so later runs skip it. If the old release is not healthy either, the app is left stopped, the journal and the sync pause are kept, and an **urgent** "rollback FAILED" alert is sent; the next run (or `--rollback`) retries the rollback.
+10. Keep 3 releases (always `current` and `previous`), the newest 3 pre-update copies and the newest 2 `failed-update-*` directories (never the only copy a pending switch still needs).
 
-Downtime per update is the database copy (tens of seconds for a database of about 550 MB) plus one app start. Because the copy is taken with the app stopped, a rollback loses nothing.
+**Downtime.** The app is down from the stop to the first healthy answer: the database copy (tens of seconds for a database of about 550 MB) plus one start, about a minute. Syncs are paused from just before the stop until the 3 health probes have passed, about 1 to 2 minutes more. A rollback adds another stop, a second copy of the database (staging) and start, and another round of probes: count on up to 5 minutes in all.
+
+**What a rollback loses.** The pre-update copy is taken with the app stopped, and syncs are refused (503) for the whole switch, so a Celigo sync is never lost by a rollback: refused calls are retried and land in the restored database. What the restored database does not have is anything else written to the new release while it was being verified: an admin edit, a CSV import, a settings change, activity log rows. Those stay in `shared/data/failed-update-<stamp>-<tag>/price-checker.db`. Syncs can be lost only if the sync pause went stale: a switch interrupted and left pending for more than 30 minutes (for example power lost during verification and the VM back on the new release) accepts syncs again; if the run that finishes it then rolls back, those syncs are in the `failed-update-…` database, not the live one. Re-run the Celigo flow (or wait for the next delta export) after such a rollback.
+
+### Syncs during a switch
+
+While `shared/state/sync-paused` exists and is less than 30 minutes old, the app answers `POST /api/sync/products` with **HTTP 503** and `Retry-After: 300`, after checking the API key (a wrong key still gets 401). It writes nothing and logs one activity row with outcome `paused` (level info). Kiosk lookups, `/api/health` and the admin pages are not affected by the pause. While the app is stopped, nginx answers 502 for every request. The file is created by the updater and by the migration before the app is stopped, and removed after a commit or a completed rollback (also by the crash recovery). The app reads its path from `SYNC_PAUSE_FILE` (set by the migration's drop-in and in [deploy/price-checker.service.example](../deploy/price-checker.service.example)); unset, there is no pause. A file more than 30 minutes old is ignored, so a dead updater never blocks syncs for long.
+
+**Expect Celigo errors during the window.** Celigo retries 5xx answers; calls that still fail show up as errors in the flow's run history (503 "sync paused" or 502 from nginx) around 03:30 on nights with an update. They need no action when the next run succeeds; Celigo's delta export picks up the records again. In the app the refused calls are on the activity page as `paused`.
+
+### Crash safety
+
+The switch writes `shared/state/switch-in-progress` (atomically: temp file, fsync, rename) before and after every step: the old and new tag, the pre-update copy, and the phase (`stopped`, `snapshotted`, `switched`, `started`, `verified`, then the rollback phases). It is removed only after a commit, or after a rollback that completed and was verified. Every run, and `--rollback`, checks for it right after taking the lock:
+
+- interrupted before `current` was switched: the app is restarted on the old release, the copy discarded;
+- interrupted after the switch: the new release is verified again (started if needed) and committed if healthy, rolled back otherwise;
+- interrupted during a rollback: the rollback is continued from where it stopped.
+
+The run that finishes an interrupted switch does nothing else; the next run looks for updates again. Recovery runs even with `AUTO_UPDATE=off`. A journal that does not make sense (unknown phase, paths outside `shared/`) is not acted on: the run sends an urgent alert and stops, and a human checks the app and removes the file.
 
 ### Settings
 
@@ -514,12 +576,44 @@ In `/opt/pricechecker/shared/.env`. The script reads only these keys from the fi
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `AUTO_UPDATE` | `off` | `on`: update automatically. `notify`: only send "vX.Y.Z available". `off`: do nothing. |
+| `AUTO_UPDATE` | `off` | `on`: update automatically. `notify`: only send "vX.Y.Z available". `off`: do nothing (an interrupted switch is still finished). |
 | `AUTO_UPDATE_PIN` | unset | `vX.Y.Z`: never update past this tag. |
 | `ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_FORMAT`, `ALERT_AUTH_TOKEN`, `ALERT_NAME` | | Same as the health alerts ([§9](#alerts-on-status-changes)), same sending code (`scripts/lib/notify.sh`). Without a URL the messages are only logged. |
 | `HEALTH_URL` | `http://127.0.0.1:3100/api/health` | Health endpoint to verify. |
+| `SQLITE_PATH` | `/opt/pricechecker/shared/data/price-checker.db` | The database the switch copies and restores. |
 
-Messages: "Updated vA → vB"; "Update to vB failed during build (live app unchanged …)"; "Update to vB failed health check, rolled back to vA: <reason> … <log tail>"; "URGENT: update to vB failed … and the rollback to vA failed …" (ntfy priority urgent); "vB available" (notify mode); "Update to vB not started: <reason>"; "Auto-update could not check for new releases" (fetch failed).
+In `/etc/price-checker/auto-update.conf` (root-owned, not writable by group or others, otherwise the updater refuses to run; parsed, never executed; these keys are taken only from this file, never from `.env` or the environment):
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `AUTO_UPDATE_REPO_URL` | the public GitHub `https` URL of this project | Repository the tags are fetched from. Never taken from a checkout's `origin`. |
+| `AUTO_UPDATE_VERIFY_SIGNATURES` | `0` | `1`: deploy only tags with a valid SSH signature from `AUTO_UPDATE_ALLOWED_SIGNERS`. When `0`, every run logs "tag signatures are not verified". |
+| `AUTO_UPDATE_ALLOWED_SIGNERS` | unset | Path of an ssh allowed-signers file; must be root-owned and not writable by group or others. Required with `1`. |
+
+In the app's unit: `SYNC_PAUSE_FILE=/opt/pricechecker/shared/state/sync-paused` (see [Syncs during a switch](#syncs-during-a-switch)). If it is missing, the updater logs a warning and updates anyway, without the pause.
+
+Tuning, environment only (for example in a drop-in for the auto-update unit): `VERIFY_TIMEOUT` (180 s to the first healthy answer), `VERIFY_PROBES` (3) and `VERIFY_PROBE_INTERVAL` (20 s), `BUILD_TIMEOUT` (2700 s), `FETCH_TIMEOUT` (300 s), `LOCK_WAIT` (1800 s), `KEEP_RELEASES` (3), `KEEP_DB_BACKUPS` (3), `KEEP_FAILED_DB` (2), `BUILD_USER` (`pricechecker-build`), `BUILD_PATH` (system `PATH` for the build).
+
+Messages: "Updated vA → vB"; "Update to vB failed during build (live app unchanged …)"; "Update to vB failed health check, rolled back to vA: <reason> … <log tail>"; "URGENT: update to vB failed … and the rollback to vA failed …" (ntfy priority urgent); "vB available" (notify mode); "Update to vB not started: <reason>"; "Auto-update could not check for new releases" (fetch failed). Build, preflight and fetch failures are sent once per tag and reason: the same failure the next night is only logged; a new tag or a different reason alerts again.
+
+### Tag signatures
+
+Optional: deploy only tags signed with a known SSH key.
+
+1. Maintainer, once: sign tags with an SSH key: `git config --global gpg.format ssh` and `git config --global user.signingkey ~/.ssh/id_ed25519.pub`. Release tags are then made with `git tag -s vX.Y.Z -m "vX.Y.Z"` (instead of `-a`). Check with `git tag -v vX.Y.Z`.
+2. VM: an allowed-signers file with the maintainers' public keys, one line each:
+   ```bash
+   echo 'maintainer@example.com namespaces="git" ssh-ed25519 AAAA…' | sudo tee /etc/price-checker/allowed_signers
+   sudo chmod 644 /etc/price-checker/allowed_signers
+   ```
+3. VM: turn it on in `/etc/price-checker/auto-update.conf`:
+   ```text
+   AUTO_UPDATE_VERIFY_SIGNATURES=1
+   AUTO_UPDATE_ALLOWED_SIGNERS=/etc/price-checker/allowed_signers
+   ```
+4. `sudo /opt/pricechecker/bin/auto-update.sh --dry-run` shows which tag would be deployed. Unsigned tags, or tags signed by another key, are skipped with a log line ("skipping …: no valid signature from …"); the highest valid one below them is still deployed.
+
+Turn it on only once every tag above the running release is signed; otherwise those tags are never deployed.
 
 ### Logs and status
 
@@ -528,17 +622,19 @@ systemctl list-timers price-checker-auto-update.timer      # next run
 journalctl -u price-checker-auto-update -n 100 --no-pager   # last runs (build output prefixed "build:")
 sudo ls /var/lib/price-checker-update/logs/                 # one file per run, newest 30 kept
 sudo cat /var/lib/price-checker-update/failed-tags          # tags that were rolled back
+sudo cat /opt/pricechecker/shared/state/switch-in-progress  # only while a switch is in progress or interrupted
 readlink /opt/pricechecker/current /opt/pricechecker/previous
 sudo /opt/pricechecker/bin/auto-update.sh --dry-run          # what the next run would do; changes nothing
 ```
 
-The unit exits 0 when it updated or had nothing to do, 1 when an update failed (the app was left on, or put back on, the old release) and 2 when the rollback failed too.
+The unit exits 0 when it updated or had nothing to do, 1 when an update failed (the app was left on, or put back on, the old release) and 2 when the rollback failed too (app stopped, journal kept).
 
 ### Pause, update now
 
 - **Pause:** set `AUTO_UPDATE=off` (or `notify`) in `shared/.env`; it applies from the next run. Or stop the timer: `sudo systemctl disable --now price-checker-auto-update.timer`.
 - **Update now:** `sudo systemctl start price-checker-auto-update` (follows `AUTO_UPDATE`). With updates paused: `sudo AUTO_UPDATE=on /opt/pricechecker/bin/auto-update.sh`.
 - **Retry a tag that was rolled back:** fix the cause, then `sudo AUTO_UPDATE=on /opt/pricechecker/bin/auto-update.sh --retry-failed`, or delete its line from `/var/lib/price-checker-update/failed-tags` and let the timer retry. A newer tag is tried anyway.
+- **After an urgent "rollback FAILED":** the app is stopped. Look at the log, fix the cause (disk full, a broken old release), then `sudo /opt/pricechecker/bin/auto-update.sh --rollback` finishes the rollback (or wait for the next run).
 
 ### Deploy or pin a version by hand
 
@@ -552,7 +648,7 @@ The unit exits 0 when it updated or had nothing to do, 1 when an update failed (
 sudo /opt/pricechecker/bin/auto-update.sh --rollback
 ```
 
-It takes the lock, stops the app, points `current` at `previous` (and `previous` at the abandoned release), starts the app and checks health, and records the abandoned tag in `failed-tags` so the nightly run doesn't install it again. **It does not restore the database:** the older release runs on the database as the newer one migrated it, which works for this app's additive migrations. If the newer release damaged data, restore its pre-update copy as well, with the [Restore](#restore) procedure: in step 2 use `cp /opt/pricechecker/shared/pre-update/price-checker-<stamp>-<old>-to-<new>.db "$WORK/restore.db"` instead of the `gunzip` line. Changes since the update are then lost; catch up as in step 5.
+It takes the lock, stops the app, points `current` at `previous` (and `previous` at the abandoned release), starts the app and checks health, and records the abandoned tag in `failed-tags` so the nightly run doesn't install it again. If an interrupted switch is pending, it finishes that switch backwards instead (database included) and stops. **It does not restore the database otherwise:** the older release runs on the database as the newer one migrated it, which works for this app's additive migrations. If the newer release damaged data, restore its pre-update copy as well, with the [Restore](#restore) procedure: in step 2 use `cp /opt/pricechecker/shared/pre-update/price-checker-<stamp>-<old>-to-<new>.db "$WORK/restore.db"` instead of the `gunzip` line. Changes since the update are then lost; catch up as in step 5.
 
 To go back further than `previous`, as root: `systemctl stop price-checker`, `ln -sfn releases/vX.Y.Z /opt/pricechecker/current.new && mv -T /opt/pricechecker/current.new /opt/pricechecker/current`, `systemctl start price-checker`, then set `AUTO_UPDATE_PIN=vX.Y.Z` (or `AUTO_UPDATE=off`) so the next night doesn't move it forward again.
 
@@ -560,8 +656,8 @@ To go back further than `previous`, as root: `systemctl stop price-checker`, `ln
 
 **A tag `vX.Y.Z` on `main` ships to every VM with `AUTO_UPDATE=on` that night.** So:
 
-1. Bump the version in `package.json`, the root of `package-lock.json` and `APP_VERSION` in `src/lib/version.ts`, and add the `CHANGELOG.md` section. The updater checks that `/api/health` reports the tag's version after the switch; a release that still reports the old one is rolled back.
-2. Merge to `main`, then tag the merge commit and push the tag: `git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`.
+1. Bump the version in `package.json` and the root of `package-lock.json` (`npm version X.Y.Z --no-git-tag-version`), and add the `CHANGELOG.md` section. `APP_VERSION` (`src/lib/version.ts`) comes from `package.json`. The updater refuses a tag whose `package.json` has another version, and checks that `/api/health` reports the tag's version after the switch; a release that reports another one is rolled back.
+2. Merge to `main`, then tag the merge commit and push the tag: `git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z` (`git tag -s` when the VMs verify signatures).
 3. Only stable `vX.Y.Z` tags reachable from `main` are deployed. Use a pre-release tag (`vX.Y.Z-rc.1`) for anything that should not ship. Never move or delete a released tag.
-4. Releases must build with `npm ci && npm run build` and start with `npm run start`, with no `.env` at build time. Migrations must run on start and keep the previous release working on the migrated database (additive changes), because a manual `--rollback` keeps it.
+4. Releases must build with `npm ci && npm run build` and start with `npm run start`, with no `.env` at build time and without writing outside the release directory. At runtime a release may write only `.next/cache` inside its directory. Migrations must run on start and keep the previous release working on the migrated database (additive changes), because a manual `--rollback` keeps it.
 5. Changes to `scripts/auto-update.sh`, `health-alert.sh`, `backup-db.sh` or `lib/notify.sh` reach the VM's `bin/` after the first successful update to that tag, and run from the following night.

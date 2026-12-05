@@ -3,12 +3,16 @@
 # price-checker-auto-update.timer.example (as .timer). Needs the release-directory
 # layout (scripts/migrate-to-release-layout.sh) and sqlite3, git, curl, flock.
 #
-# Runs as root: it stops/starts the app and switches releases. Builds and database
-# work run as the app user (runuser). The script runs from the root-owned copy in
-# /opt/pricechecker/bin, which each successful update refreshes from the new tag.
+# Runs as root: it stops/starts the app and switches releases. Builds run as the
+# build user pricechecker-build (no access to shared/ or other releases); database work
+# runs as the app user (runuser). The script runs from the root-owned copy in
+# /opt/pricechecker/bin, which each successful update refreshes from the commit the new
+# release was built from.
 #
 # Settings: AUTO_UPDATE=on|notify|off (default off) and the ALERT_* values, read from
-# /opt/pricechecker/shared/.env by the script itself.
+# /opt/pricechecker/shared/.env by the script itself. Repository URL and tag signature
+# checks: /etc/price-checker/auto-update.conf (root-owned). Turn the timer on only after
+# an attended first update (docs/on-prem-deployment.md §10, "Rollout").
 #
 # sudo systemctl daemon-reload
 # sudo systemctl enable --now price-checker-auto-update.timer
