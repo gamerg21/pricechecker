@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.2.1 - 2026-12-05
+
+Fixes from a review of 1.2.0.
+
+### Fixed
+- The database is opened with a 30 s `busy_timeout` (was better-sqlite3's default 5 s), set before any startup migration. Parallel `next build` workers or a running app writing during the migrations (which can build an index over `api_activity`) no longer hit `SQLITE_BUSY` as easily. The deploy docs now say to stop the app during the build and first start after an upgrade.
+- Restore step 4 and both rollback blocks in docs/on-prem-deployment.md now fail the post-start health check unless the answer is HTTP 200 with status `ok` or `degraded` (`curl -fsS`, status read with jq or, without it, sed), and say what to check when it fails. Before, any answer, including a 503 `down`, passed.
+
+### Changed
+- The barcode-conflict list on `/admin/data-quality` runs its query once per page view: the total comes from `COUNT(*) OVER ()` in the same pass instead of a second run of the CTE and its `json_each`. Results and order are unchanged.
+- The conflict window for sync rows (single-record and batch, `/api/sync/products`) is capped at the success/info activity retention, since older sync rows are pruned. CSV-import conflicts are admin audit rows, kept at least 365 days, so they keep the requested window (capped at the audit retention). The page notes which window applied to which source when either is shorter than the one requested.
+
+### Notes
+- Docs: next to the 9 MB CSV upload limit, a full catalog export of about 41k items measured about 5.4 MB.
+- No schema change and no migration.
+- Previous release: `v1.2.0`
+
 ## 1.2.0 - 2026-11-28
 
 Data quality and operations: find items the sync silently misses, see price changes, and get told when sync stops.

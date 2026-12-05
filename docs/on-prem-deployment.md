@@ -159,6 +159,8 @@ The admin panel requires a username and password (manage accounts at `/admin/use
 
 After `npm run build`, run `npm run start` (or the systemd unit) so Node listens on **3100**; nginx proxies `https://…/api/sync/products` to `http://127.0.0.1:3100`.
 
+**Upgrades:** stop the app (`systemctl stop price-checker`) before `npm ci && npm run build`, and start it again afterwards, as the restore procedure in [§9](#restore) does. `next build` loads the database module in parallel workers, and the first start after an upgrade may run migrations that build indexes over the large `api_activity` table. With the old app still writing, they compete for the write lock. The app waits up to 30 s for a lock (`busy_timeout`); a longer wait fails with `SQLITE_BUSY`. Back up the database first (`scripts/backup-db.sh`).
+
 ## 7. Verification checklist
 
 1. **LAN:** `curl -I http://<VM-IP>:3100` — expect HTTP 200 from Next.js.
@@ -304,10 +306,18 @@ DATA=/opt/pricechecker/data
    chown pricechecker:pricechecker "$DATA/price-checker.db" &&
    chmod 600 "$DATA/price-checker.db" &&
    systemctl start price-checker &&
-   curl -sS --retry 5 --retry-connrefused --retry-delay 2 http://127.0.0.1:3100/api/health
+   { # health: HTTP 200 and status ok or degraded (curl -f fails on 503 "down")
+     S=; H="$(curl -fsS --retry 5 --retry-connrefused --retry-delay 2 http://127.0.0.1:3100/api/health)" &&
+     S="$( { command -v jq >/dev/null && printf '%s' "$H" | jq -r '.status // empty'; } 2>/dev/null ||
+           printf '%s' "$H" | sed -n 's/^[^"]*"status"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' | head -n 1 )" &&
+     case "$S" in ok|degraded) true ;; *) false ;; esac ||
+     { echo "HEALTH CHECK FAILED (status: ${S:-none}). Need HTTP 200 with status ok or degraded."; echo "  Look at: systemctl status price-checker; journalctl -u price-checker -n 50 --no-pager; curl -sS http://127.0.0.1:3100/api/health"; false; } &&
+     echo "OK: app is up; health status: $S"; }
    ```
 
-   Optionally restore the kiosk logo from the same night (only after the step above printed a health status):
+   The last line must start with `OK:`. `degraded` is accepted: the last sync in the restored data may be old enough to trip the freshness check until you catch up in step 5. `HEALTH CHECK FAILED` means the app did not answer, answered with an error (HTTP 503 is `down`: the database could not be read), or reported another status; check the service log before going on.
+
+   Optionally restore the kiosk logo from the same night (only after the step above printed `OK:`):
 
    ```bash
    install -o pricechecker -g pricechecker -m 644 /var/lib/price-checker-backups/kiosk-screensaver-YYYYmmdd-HHMMSS.png /opt/pricechecker/public/kiosk-screensaver.png
@@ -315,11 +325,11 @@ DATA=/opt/pricechecker/data
 
    The app switches the restored file back to WAL mode on open and runs any pending migrations.
 
-5. Catch up on changes since the backup: re-run the Celigo flow for the gap (or a full export), or import a full NetSuite CSV on `/admin/upload`. Then run the NetSuite compare on `/admin/data-quality/compare` to confirm nothing is missing. Once you're satisfied, remove the work copy and the rollback directory: `rm -rf -- "$WORK" "$ROLLBACK"`.
+5. Catch up on changes since the backup: re-run the Celigo flow for the gap (or a full export), or import a full NetSuite CSV on `/admin/upload` (9 MB upload limit; a full catalog export of about 41k items measured about 5.4 MB). Then run the NetSuite compare on `/admin/data-quality/compare` to confirm nothing is missing. Once you're satisfied, remove the work copy and the rollback directory: `rm -rf -- "$WORK" "$ROLLBACK"`.
 
 #### Undo an aborted step 3
 
-If step 3 printed ABORT, some live files moved and at least one did not. The files still in `$DATA` are part of the live database (a `-wal` there can hold committed data). **Do not delete anything.** The block below moves back only what moved, never overwrites, and starts the app only if every original file is back; otherwise it stops and leaves the app stopped for you to resolve by hand.
+If step 3 printed ABORT, some live files moved and at least one did not. The files still in `$DATA` are part of the live database (a `-wal` there can hold committed data). **Do not delete anything.** The block below moves back only what moved, never overwrites, and starts the app only if every original file is back; otherwise it stops and leaves the app stopped for you to resolve by hand. After starting the app it checks health and prints `OK:` only for HTTP 200 with status `ok` or `degraded`; otherwise it prints `STOP: health check failed` and exits non-zero, leaving the app running for you to inspect.
 
 ```bash
 DATA=/opt/pricechecker/data
@@ -346,13 +356,19 @@ ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
   done
   ls -la "$DATA"
   systemctl start price-checker
-  echo "OK: original files back in place; app started"
+  # Health: HTTP 200 and status ok or degraded (curl -f fails on 503 "down").
+  S=; H="$(curl -fsS --retry 5 --retry-connrefused --retry-delay 2 http://127.0.0.1:3100/api/health)" &&
+  S="$( { command -v jq >/dev/null && printf '%s' "$H" | jq -r '.status // empty'; } 2>/dev/null ||
+        printf '%s' "$H" | sed -n 's/^[^"]*"status"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' | head -n 1 )" &&
+  case "$S" in ok|degraded) true ;; *) false ;; esac ||
+    { echo "STOP: health check failed (status: ${S:-none}); the app is running but not healthy."; echo "  Look at: systemctl status price-checker; journalctl -u price-checker -n 50 --no-pager; curl -sS http://127.0.0.1:3100/api/health"; exit 1; }
+  echo "OK: original files back in place; app started; health status: $S"
 )
 ```
 
 #### Roll back after a completed restore
 
-Use this only after step 4 installed the restored file, to return to the database as it was before the restore. In a new shell, find the rollback directory with `ls -d /opt/pricechecker/data/pre-restore-*`. The block sets the restored files aside (never deletes them), moves every original back, and starts the app only if all of that succeeded. On any failure it stops with the app stopped, so SQLite never opens a database beside the wrong `-wal`.
+Use this only after step 4 installed the restored file, to return to the database as it was before the restore. In a new shell, find the rollback directory with `ls -d /opt/pricechecker/data/pre-restore-*`. The block sets the restored files aside (never deletes them), moves every original back, and starts the app only if all of that succeeded. On any failure it stops with the app stopped, so SQLite never opens a database beside the wrong `-wal`. After the start it checks health the same way as restore step 4 and prints `OK:` only for HTTP 200 with status `ok` or `degraded`; otherwise `STOP: health check failed`, with the app left running for you to inspect.
 
 ```bash
 DATA=/opt/pricechecker/data
@@ -389,7 +405,12 @@ ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
   done
   ls -la "$DATA"
   systemctl start price-checker
-  echo "OK: rolled back; app started"
-  curl -sS --retry 5 --retry-connrefused --retry-delay 2 http://127.0.0.1:3100/api/health
+  # Health: HTTP 200 and status ok or degraded (curl -f fails on 503 "down").
+  S=; H="$(curl -fsS --retry 5 --retry-connrefused --retry-delay 2 http://127.0.0.1:3100/api/health)" &&
+  S="$( { command -v jq >/dev/null && printf '%s' "$H" | jq -r '.status // empty'; } 2>/dev/null ||
+        printf '%s' "$H" | sed -n 's/^[^"]*"status"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' | head -n 1 )" &&
+  case "$S" in ok|degraded) true ;; *) false ;; esac ||
+    { echo "STOP: health check failed (status: ${S:-none}); the app is running but not healthy."; echo "  Look at: systemctl status price-checker; journalctl -u price-checker -n 50 --no-pager; curl -sS http://127.0.0.1:3100/api/health"; exit 1; }
+  echo "OK: rolled back; app started; health status: $S"
 )
 ```
