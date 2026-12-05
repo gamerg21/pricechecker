@@ -4,34 +4,47 @@
 #
 #   /opt/pricechecker/                 root:root 755
 #     repo.git/                        root-owned bare mirror of the GitHub repo (main + tags)
-#     releases/<tag>/                  one checkout + node_modules + build per release
+#     releases/<tag>/                  one release (source + node_modules + build),
+#                                      root:pricechecker, read-only for the app except .next/cache
 #     current -> releases/<tag>        the release the service runs
 #     previous -> releases/<tag>       the release that ran before it (rollback target)
-#     shared/.env                      settings (root:pricechecker 640)
-#     shared/data/                     SQLite database (pricechecker)
-#     shared/public/                   uploaded kiosk logo (pricechecker)
-#     shared/pre-update/               database copies taken right before each update
-#     shared/home/                     HOME for builds (npm cache)
-#     shared/deploy.lock               flock shared with the backup unit
+#     shared/                          root:pricechecker 750 (the build user cannot enter it)
+#       .env                           settings (root:pricechecker 640)
+#       data/                          SQLite database (pricechecker 700)
+#       public/                        uploaded kiosk logo (pricechecker)
+#       pre-update/                    database copies taken right before each update
+#       state/switch-in-progress       journal of a release switch (root); see "Crash safety"
+#       state/sync-paused              while present (and < 30 min old) the app answers
+#                                      POST /api/sync/products with 503 + Retry-After
+#       deploy.lock                    flock shared with the backup unit
 #     bin/                             root-owned copies of the ops scripts (this one too)
+#   /etc/price-checker/auto-update.conf  root-owned: repository URL, tag signature checks
 #
 # One run:
-#   1. read AUTO_UPDATE (on | notify | off; default off) and alert settings from shared/.env
-#   2. take the deploy lock (flock), so runs, backups and manual deploys never overlap
-#   3. fetch main and tags; pick the highest stable vX.Y.Z tag above the current release
-#      (capped at AUTO_UPDATE_PIN when set; tags whose update was rolled back are skipped)
-#      and check it is reachable from main. Nothing newer: exit quietly.
+#   1. read settings; take the deploy lock (flock), so runs, backups and manual deploys
+#      never overlap; only then read current/previous and the release list
+#   2. an interrupted switch (state/switch-in-progress) is resumed first: verified and
+#      committed, or rolled back; then the run ends
+#   3. fetch main and tags from the configured URL (timeout 300 s); take the highest
+#      stable vX.Y.Z tag above the running release that is on main, not rolled back
+#      before, at most AUTO_UPDATE_PIN, and signed (when required). Off-main or unsigned
+#      tags are skipped, never block a lower valid one. Never a downgrade.
 #   4. notify mode: send "vB available" once per tag and stop.
-#   5. preflight: tools, free disk, current health
-#   6. build releases/<tag>.tmp as the app user with SQLITE_PATH on a throwaway database;
-#      rename to releases/<tag> only on success. A failed build leaves the live app alone.
-#   7. pause alerts (maintenance flag), stop the app, copy the database with VACUUM INTO
-#      (+ quick_check), switch `current` atomically, start the app (it migrates on start)
-#   8. verify /api/health for up to VERIFY_TIMEOUT seconds (HTTP 200 and ok/degraded,
-#      and the reported version matches the tag when the release reports one)
-#   9. on failure: stop, switch back, move the failed version's database files aside,
-#      restore the pre-update copy, start and verify. If that fails too: urgent alert.
-#  10. prune old releases and database copies; install this release's ops scripts in bin/
+#   5. preflight: tools, package.json version == tag, free disk on each filesystem
+#      (release + 2 x (database + WAL)), current health. Alerts once per tag and reason.
+#   6. build releases/<tag>.tmp as the build user (pricechecker-build, no access to
+#      shared/ or other releases), with a throwaway SQLITE_PATH and a per-build npm cache,
+#      under timeout --kill-after; then root:pricechecker, read-only for the app.
+#   7. switch, journalled phase by phase: pause syncs and alerts, stop the app, copy the
+#      database with VACUUM INTO (+ quick_check), switch `current`, start the app
+#   8. verify /api/health: a healthy answer within VERIFY_TIMEOUT, then VERIFY_PROBES
+#      consecutive healthy answers VERIFY_PROBE_INTERVAL apart, each reporting the tag's
+#      version (required from v1.3.0; older releases may report none)
+#   9. on failure: stop, switch back, stage the pre-update copy next to the database and
+#      quick_check it, move the failed database files aside, rename the staged copy into
+#      place, start and verify. If that fails too: urgent alert (journal kept).
+#  10. un-pause syncs, prune old releases and copies, install the ops scripts from the
+#      same commit the release was built from
 #
 # Usage: auto-update.sh [--dry-run] [--retry-failed]
 #        auto-update.sh --rollback [--dry-run]
@@ -39,7 +52,8 @@
 #   --retry-failed  also consider tags whose update was rolled back before
 #   --rollback      switch the code back to the `previous` release now (no database
 #                   restore; see the docs) and stop nightly runs from re-installing the
-#                   abandoned tag. Works whatever AUTO_UPDATE is set to.
+#                   abandoned tag. With an interrupted switch pending, finishes that
+#                   switch backwards instead (and stops). Works whatever AUTO_UPDATE is.
 #
 # Settings (environment wins over shared/.env; only these keys are read from the file,
 # and the file is parsed, never executed):
@@ -49,12 +63,18 @@
 #                         same as scripts/health-alert.sh (scripts/lib/notify.sh)
 #   HEALTH_URL            default http://127.0.0.1:3100/api/health
 #   SQLITE_PATH           default $APP_BASE/shared/data/price-checker.db
+# Root configuration, only from AUTO_UPDATE_CONF (default /etc/price-checker/auto-update.conf;
+# must be owned by root and not writable by group or others; parsed, never executed):
+#   AUTO_UPDATE_REPO_URL             repository to fetch (default the public GitHub URL)
+#   AUTO_UPDATE_VERIFY_SIGNATURES    1: deploy only tags with a valid SSH signature
+#   AUTO_UPDATE_ALLOWED_SIGNERS      root-owned ssh allowed-signers file (required with 1)
 # Paths and tuning (environment only): APP_BASE (/opt/pricechecker), APP_USER
-# (pricechecker), SERVICE (price-checker), MAIN_BRANCH (main), STATE_DIR
-# ($STATE_DIRECTORY or /var/lib/price-checker-update), MAINTENANCE_FLAG
-# (/run/price-checker/maintenance), VERIFY_TIMEOUT (180), VERIFY_INTERVAL (5),
-# LOCK_WAIT (1800), BUILD_TIMEOUT (2700), KEEP_RELEASES (3), KEEP_DB_BACKUPS (3),
-# BUILD_PATH (system PATH for the build).
+# (pricechecker), BUILD_USER (pricechecker-build), SERVICE (price-checker), MAIN_BRANCH
+# (main), STATE_DIR ($STATE_DIRECTORY or /var/lib/price-checker-update), MAINTENANCE_FLAG
+# (/run/price-checker/maintenance), SYNC_PAUSE_FILE ($APP_BASE/shared/state/sync-paused),
+# VERIFY_TIMEOUT (180), VERIFY_INTERVAL (5), VERIFY_PROBES (3), VERIFY_PROBE_INTERVAL
+# (20), LOCK_WAIT (1800), FETCH_TIMEOUT (300), BUILD_TIMEOUT (2700), KEEP_RELEASES (3),
+# KEEP_DB_BACKUPS (3), KEEP_FAILED_DB (2), BUILD_PATH (system PATH for the build).
 #
 # Exit status: 0 nothing to do, notified, or updated; 1 an update or check failed (the
 # live app was left on, or put back on, the old release); 2 the rollback failed too.
@@ -65,9 +85,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source-path=SCRIPTDIR source=lib/notify.sh
 . "$SCRIPT_DIR/lib/notify.sh"
 
+RUN_LOG=""
 log() {
   echo "auto-update: $*"
-  if [[ -n "${RUN_LOG:-}" ]]; then printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$RUN_LOG" 2>/dev/null || true; fi
+  if [[ -n "$RUN_LOG" ]]; then printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$RUN_LOG" 2>/dev/null || true; fi
 }
 die() {
   log "ERROR: $*"
@@ -92,7 +113,9 @@ done
 
 # --- Paths --------------------------------------------------------------------------
 APP_BASE="${APP_BASE:-/opt/pricechecker}"
+APP_BASE="${APP_BASE%/}"
 APP_USER="${APP_USER:-pricechecker}"
+BUILD_USER="${BUILD_USER:-pricechecker-build}"
 SERVICE="${SERVICE:-price-checker}"
 MAIN_BRANCH="${MAIN_BRANCH:-main}"
 RELEASES="$APP_BASE/releases"
@@ -104,7 +127,10 @@ OPS_BIN="$APP_BASE/bin"
 ENV_FILE="${ENV_FILE:-$SHARED/.env}"
 LOCK_FILE="${LOCK_FILE:-$SHARED/deploy.lock}"
 PRE_DIR="$SHARED/pre-update"
-BUILD_HOME="$SHARED/home"
+SHARED_STATE="$SHARED/state"
+JOURNAL="$SHARED_STATE/switch-in-progress"
+SYNC_PAUSE_FILE="${SYNC_PAUSE_FILE:-$SHARED_STATE/sync-paused}"
+CONF_FILE="${AUTO_UPDATE_CONF:-/etc/price-checker/auto-update.conf}"
 if [[ -n "${STATE_DIR:-}" ]]; then
   :
 elif [[ -n "${STATE_DIRECTORY:-}" ]]; then
@@ -114,43 +140,73 @@ else
 fi
 FAILED_TAGS_FILE="$STATE_DIR/failed-tags"
 NOTIFIED_FILE="$STATE_DIR/notified-available"
+ALERTED_FILE="$STATE_DIR/last-failure-alert"
 MAINTENANCE_FLAG="${MAINTENANCE_FLAG:-/run/price-checker/maintenance}"
 VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-180}"
 VERIFY_INTERVAL="${VERIFY_INTERVAL:-5}"
+VERIFY_PROBES="${VERIFY_PROBES:-3}"
+VERIFY_PROBE_INTERVAL="${VERIFY_PROBE_INTERVAL:-20}"
 LOCK_WAIT="${LOCK_WAIT:-1800}"
+FETCH_TIMEOUT="${FETCH_TIMEOUT:-300}"
 BUILD_TIMEOUT="${BUILD_TIMEOUT:-2700}"
 KEEP_RELEASES="${KEEP_RELEASES:-3}"
 KEEP_DB_BACKUPS="${KEEP_DB_BACKUPS:-3}"
+KEEP_FAILED_DB="${KEEP_FAILED_DB:-2}"
 BUILD_PATH="${BUILD_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
 TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+# Releases from this one on report their version in /api/health; older ones may not.
+FIRST_VERSIONED_TAG="v1.3.0"
+DEFAULT_REPO_URL="https://github.com/gamerg21/pricechecker.git"
+NON_ROOT_TEST="${AUTO_UPDATE_ALLOW_NON_ROOT:-}" # tests only
 
-for v in VERIFY_TIMEOUT VERIFY_INTERVAL LOCK_WAIT BUILD_TIMEOUT KEEP_RELEASES KEEP_DB_BACKUPS; do
+for v in VERIFY_TIMEOUT VERIFY_INTERVAL VERIFY_PROBES VERIFY_PROBE_INTERVAL LOCK_WAIT FETCH_TIMEOUT \
+  BUILD_TIMEOUT KEEP_RELEASES KEEP_DB_BACKUPS KEEP_FAILED_DB; do
   [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || die "$v must be a positive integer (got '${!v}')"
 done
 ((KEEP_RELEASES >= 2)) || die "KEEP_RELEASES must be at least 2 (current and previous)"
 
-# --- Settings from shared/.env -------------------------------------------------------
-SETTINGS_KEYS=(AUTO_UPDATE AUTO_UPDATE_PIN ALERT_WEBHOOK_URL ALERT_WEBHOOK_FORMAT
-  ALERT_AUTH_TOKEN ALERT_NAME HEALTH_URL SQLITE_PATH)
-declare -A FROM_ENV=()
-for key in "${SETTINGS_KEYS[@]}"; do
-  [[ -n "${!key+x}" ]] && FROM_ENV[$key]=1
-done
-# KEY=VALUE lines (optionally "export KEY=..."), surrounding quotes stripped. Only the
-# keys above are taken; nothing is evaluated. Later lines win, like systemd.
-if [[ -r "$ENV_FILE" ]]; then
+if [[ "$(id -u)" != 0 && -z "$NON_ROOT_TEST" ]]; then
+  die "must run as root (it switches releases and manages the service)"
+fi
+
+# --- Settings ------------------------------------------------------------------------
+# parse_kv FILE USE_ENV KEY...: KEY=VALUE lines (optionally "export KEY=..."), surrounding
+# quotes stripped. Only the listed keys are taken; nothing is evaluated. Later lines win,
+# like systemd. USE_ENV=1: a key already set in the environment keeps that value.
+parse_kv() {
+  local file="$1" use_env="$2" line key val
+  shift 2
+  local -A wanted=() from_env=()
+  for key in "$@"; do
+    wanted[$key]=1
+    if [[ "$use_env" == 1 && -n "${!key+x}" ]]; then from_env[$key]=1; fi
+  done
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
     key="${BASH_REMATCH[2]}"
     val="${BASH_REMATCH[3]}"
-    [[ " ${SETTINGS_KEYS[*]} " == *" $key "* ]] || continue
-    [[ -n "${FROM_ENV[$key]:-}" ]] && continue
+    [[ -n "${wanted[$key]:-}" && -z "${from_env[$key]:-}" ]] || continue
     if [[ "$val" =~ ^\"(.*)\"[[:space:]]*$ || "$val" =~ ^\'(.*)\'[[:space:]]*$ ]]; then
       val="${BASH_REMATCH[1]}"
     fi
     printf -v "$key" '%s' "$val"
-  done <"$ENV_FILE"
+  done <"$file"
+}
+
+# A file root can trust: a regular file (not a link) owned by the running user (root)
+# and not writable by group or others.
+trusted_file() {
+  local f="$1" mode
+  [[ -f "$f" && ! -L "$f" ]] || return 1
+  [[ "$(stat -c %u -- "$f")" == "$(id -u)" ]] || return 1
+  mode="$(stat -c %a -- "$f")"
+  (((8#$mode & 8#022) == 0))
+}
+
+if [[ -r "$ENV_FILE" ]]; then
+  parse_kv "$ENV_FILE" 1 AUTO_UPDATE AUTO_UPDATE_PIN ALERT_WEBHOOK_URL ALERT_WEBHOOK_FORMAT \
+    ALERT_AUTH_TOKEN ALERT_NAME HEALTH_URL SQLITE_PATH
 fi
 AUTO_UPDATE="${AUTO_UPDATE:-off}"
 AUTO_UPDATE_PIN="${AUTO_UPDATE_PIN:-}"
@@ -162,6 +218,22 @@ HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:3100/api/health}"
 DB="${SQLITE_PATH:-$SHARED/data/price-checker.db}"
 DATA_DIR="$(dirname -- "$DB")"
 
+# Root configuration: never from the environment, .env, or the app's checkout.
+unset AUTO_UPDATE_REPO_URL AUTO_UPDATE_VERIFY_SIGNATURES AUTO_UPDATE_ALLOWED_SIGNERS
+if [[ -e "$CONF_FILE" || -L "$CONF_FILE" ]]; then
+  trusted_file "$CONF_FILE" ||
+    die "$CONF_FILE must be a regular file owned by root and not writable by group or others"
+  parse_kv "$CONF_FILE" 0 AUTO_UPDATE_REPO_URL AUTO_UPDATE_VERIFY_SIGNATURES AUTO_UPDATE_ALLOWED_SIGNERS
+fi
+REPO_URL="${AUTO_UPDATE_REPO_URL:-$DEFAULT_REPO_URL}"
+VERIFY_SIGNATURES="${AUTO_UPDATE_VERIFY_SIGNATURES:-0}"
+ALLOWED_SIGNERS="${AUTO_UPDATE_ALLOWED_SIGNERS:-}"
+[[ -n "$REPO_URL" && ! "$REPO_URL" =~ [[:space:]] ]] || die "AUTO_UPDATE_REPO_URL in $CONF_FILE is empty or contains whitespace"
+case "$VERIFY_SIGNATURES" in
+  0 | 1) ;;
+  *) die "AUTO_UPDATE_VERIFY_SIGNATURES in $CONF_FILE must be 0 or 1" ;;
+esac
+
 case "$AUTO_UPDATE" in
   on | notify | off) ;;
   *) die "AUTO_UPDATE must be on, notify or off (got '${AUTO_UPDATE}')" ;;
@@ -171,43 +243,48 @@ if [[ -n "$AUTO_UPDATE_PIN" && ! "$AUTO_UPDATE_PIN" =~ $TAG_RE ]]; then
 fi
 notify_check_config || exit 1
 
-if [[ "$(id -u)" != 0 && -z "${AUTO_UPDATE_ALLOW_NON_ROOT:-}" ]]; then # the escape hatch is for tests
-  die "must run as root (it switches releases and manages the service)"
-fi
-
-if [[ "$AUTO_UPDATE" == "off" && "$DO_ROLLBACK" == 0 ]]; then
+# Nothing to do, unless an interrupted switch is waiting to be resolved.
+if [[ "$AUTO_UPDATE" == "off" && "$DO_ROLLBACK" == 0 && ! -e "$JOURNAL" ]]; then
   log "AUTO_UPDATE=off; nothing to do"
   exit 0
 fi
 
 # --- Helpers ------------------------------------------------------------------------
 STAMP="$(date +%Y%m%d-%H%M%S)"
-RUN_LOG=""
 TMP_ITEMS=()
 FLAG_SET=0
-IN_SWITCH=0
+SWITCH_ACTIVE=0 # 1 while a switch is in progress and no deliberate exit was taken
 # shellcheck disable=SC2317 # called from the EXIT trap
 cleanup() {
   local rc=$?
-  if [[ "$IN_SWITCH" == 1 ]]; then
-    # Died between stopping the app and finishing verification or rollback.
-    log "ERROR: auto-update stopped unexpectedly in the middle of a switch (exit ${rc})"
-    send "[${ALERT_NAME}] URGENT: auto-update stopped unexpectedly during a release switch; the app may be down. Check: systemctl status ${SERVICE}; readlink ${CURRENT_LINK}" \
+  if [[ "$SWITCH_ACTIVE" == 1 ]]; then
+    # Died in the middle of a switch. The journal stays; the next run resumes it.
+    log "ERROR: auto-update stopped unexpectedly in the middle of a switch (exit ${rc}); the next run (or --rollback) resumes it"
+    send "[${ALERT_NAME}] URGENT: auto-update stopped unexpectedly during a release switch; the app may be down. The next run resumes it, or now: sudo ${OPS_BIN}/auto-update.sh --rollback. Check: systemctl status ${SERVICE}" \
       "Price checker update ABORTED" "rotating_light" "urgent" || true
   fi
-  [[ "$FLAG_SET" == 1 ]] && rm -f -- "$MAINTENANCE_FLAG"
+  if [[ "$FLAG_SET" == 1 ]]; then rm -f -- "$MAINTENANCE_FLAG"; fi
   local item
   for item in ${TMP_ITEMS[@]+"${TMP_ITEMS[@]}"}; do rm -rf -- "$item"; done
 }
 trap cleanup EXIT
 
 as_app() { runuser -u "$APP_USER" -- "$@"; }
+# chown only as root (the non-root test mode cannot chown).
+chown_root() { if [[ -z "$NON_ROOT_TEST" ]]; then chown "$@"; fi; }
 # systemctl without the lock fd: nothing it starts may keep the deploy lock held.
 svc() { systemctl "$@" 9>&-; }
 APP_GROUP="$(id -gn "$APP_USER" 2>/dev/null || echo "$APP_USER")"
 
-# Compare dotted versions (vX.Y.Z): true when $1 > $2.
+# Tests only: die like a crash (SIGKILL, no traps) at a named point.
+crash_point() {
+  if [[ -n "$NON_ROOT_TEST" && "${AUTO_UPDATE_TEST_CRASH_AT:-}" == "$1" ]]; then kill -9 "$$"; fi
+  return 0
+}
+
+# Compare dotted versions (vX.Y.Z): ver_gt true when $1 > $2, ver_ge when $1 >= $2.
 ver_gt() { [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]; }
+ver_ge() { [[ "$1" == "$2" ]] || ver_gt "$1" "$2"; }
 
 release_of() { # basename of the release a link points to; empty when not a valid link
   local target
@@ -233,6 +310,21 @@ send() { # MESSAGE TITLE TAGS PRIORITY; never fatal
   return 0
 }
 
+# Send a failure alert once per (tag, reason key); again only when either changes.
+alert_once() { # KEY MESSAGE TITLE TAGS PRIORITY
+  local sig="${TO:--}|$1"
+  shift
+  if [[ "$DRY_RUN" == 1 ]]; then return 0; fi
+  if [[ "$(head -n 1 -- "$ALERTED_FILE" 2>/dev/null || true)" == "$sig" ]]; then
+    log "already alerted for this failure ($sig); not alerting again"
+    return 0
+  fi
+  send "$@"
+  printf '%s\n' "$sig" >"$ALERTED_FILE" 2>/dev/null || log "WARNING: could not write $ALERTED_FILE"
+  return 0
+}
+alert_reset() { if [[ "$DRY_RUN" == 0 ]]; then rm -f -- "$ALERTED_FILE" 2>/dev/null || true; fi; }
+
 log_tail() { # last lines of this run's log, flattened, at most ~1500 characters
   [[ -n "$RUN_LOG" && -s "$RUN_LOG" ]] || return 0
   tail -n "${1:-12}" -- "$RUN_LOG" | cut -c 21- | tr '\n' '|' | sed 's/|$//; s/|/ | /g' | tail -c 1500
@@ -243,20 +335,85 @@ service_journal_tail() {
   journalctl -u "$SERVICE" -n 15 --no-pager -o cat 2>/dev/null | tail -c 1200 | tr '\n' '|' | sed 's/|*$//; s/|/ | /g' || true
 }
 
+# Maintenance flag: health-alert.sh skips its checks while it is fresh.
 set_flag() {
   [[ "$DRY_RUN" == 1 ]] && return 0
   mkdir -p -- "$(dirname -- "$MAINTENANCE_FLAG")"
   printf 'auto-update %s (pid %s, %s)\n' "$1" "$$" "$(date '+%F %T')" >"$MAINTENANCE_FLAG"
   FLAG_SET=1
 }
-touch_flag() {
-  if [[ "$FLAG_SET" == 1 ]]; then touch -- "$MAINTENANCE_FLAG" || true; fi
-}
 clear_flag() {
-  [[ "$FLAG_SET" == 1 ]] && rm -f -- "$MAINTENANCE_FLAG"
+  if [[ "$FLAG_SET" == 1 ]]; then rm -f -- "$MAINTENANCE_FLAG"; fi
   FLAG_SET=0
 }
+# Sync pause flag: while it exists and is under 30 minutes old, the app answers syncs
+# with 503 + Retry-After and writes nothing. Set before the stop, kept fresh during
+# the switch, removed once the update is committed or the rollback has finished.
+sync_pause_set() {
+  [[ "$DRY_RUN" == 1 ]] && return 0
+  printf 'auto-update %s (pid %s, %s)\n' "$1" "$$" "$(date '+%F %T')" >"$SYNC_PAUSE_FILE.tmp" &&
+    chmod 644 -- "$SYNC_PAUSE_FILE.tmp" && mv -f -- "$SYNC_PAUSE_FILE.tmp" "$SYNC_PAUSE_FILE"
+}
+sync_pause_clear() { rm -f -- "$SYNC_PAUSE_FILE" "$SYNC_PAUSE_FILE.tmp" 2>/dev/null || log "WARNING: could not remove $SYNC_PAUSE_FILE"; }
+touch_flags() {
+  if [[ "$FLAG_SET" == 1 ]]; then touch -- "$MAINTENANCE_FLAG" 2>/dev/null || true; fi
+  if [[ -e "$SYNC_PAUSE_FILE" ]]; then touch -- "$SYNC_PAUSE_FILE" 2>/dev/null || true; fi
+}
 
+# --- Switch journal (shared/state/switch-in-progress) ---------------------------------
+# One KEY=VALUE file, replaced atomically (tmp + fsync + rename) at every phase:
+#   update:  stopping stopped snapshotted switched started verified
+#            rollback rb-stopped rb-switched rb-staged rb-aside rb-restored rb-started
+#   manual:  stopping stopped switched started   (--rollback, code only)
+# Removed only when the update is committed or the rollback has finished.
+J_KIND="" J_FROM="" J_TO="" J_SHA="" J_PRE_COPY="" J_STAGED="" J_ASIDE="" J_PHASE="" J_REASON="" J_UPDATED=""
+journal_write() {
+  J_PHASE="$1"
+  local tmp="$JOURNAL.tmp-$$"
+  if {
+    printf 'KIND=%s\nFROM=%s\nTO=%s\nSHA=%s\nPRE_COPY=%s\nSTAGED=%s\nASIDE=%s\nPHASE=%s\nREASON=%s\nPID=%s\nUPDATED=%s\n' \
+      "$J_KIND" "$J_FROM" "$J_TO" "$J_SHA" "$J_PRE_COPY" "$J_STAGED" "$J_ASIDE" "$J_PHASE" \
+      "$(printf '%s' "$J_REASON" | tr -d '\n\r' | cut -c 1-300)" "$$" "$(date '+%F %T %z')" >"$tmp" &&
+      chmod 600 -- "$tmp" && { sync -- "$tmp" 2>/dev/null || true; } && mv -f -- "$tmp" "$JOURNAL"
+  } 2>/dev/null; then
+    crash_point "$1"
+    return 0
+  fi
+  rm -f -- "$tmp" 2>/dev/null || true
+  log "WARNING: could not write the switch journal $JOURNAL (phase $1)"
+  crash_point "$1"
+  return 1
+}
+journal_clear() { rm -f -- "$JOURNAL" 2>/dev/null || log "WARNING: could not remove $JOURNAL"; }
+phase_rank() {
+  case "$1" in
+    stopping) echo 1 ;; stopped) echo 2 ;; snapshotted) echo 3 ;; switched) echo 4 ;;
+    started) echo 5 ;; verified) echo 6 ;;
+    rollback) echo 10 ;; rb-stopped) echo 11 ;; rb-switched) echo 12 ;; rb-staged) echo 13 ;;
+    rb-aside) echo 14 ;; rb-restored) echo 15 ;; rb-started) echo 16 ;;
+    *) echo 0 ;;
+  esac
+}
+journal_read() { # parse and validate; returns 1 when the journal is unusable
+  local KIND="" FROM="" TO="" SHA="" PRE_COPY="" STAGED="" ASIDE="" PHASE="" REASON="" UPDATED=""
+  parse_kv "$JOURNAL" 0 KIND FROM TO SHA PRE_COPY STAGED ASIDE PHASE REASON UPDATED
+  J_KIND="$KIND" J_FROM="$FROM" J_TO="$TO" J_SHA="$SHA" J_PRE_COPY="$PRE_COPY" J_STAGED="$STAGED"
+  J_ASIDE="$ASIDE" J_PHASE="$PHASE" J_REASON="$REASON" J_UPDATED="$UPDATED"
+  [[ "$J_KIND" == update || "$J_KIND" == manual ]] || return 1
+  [[ "$J_FROM" =~ $TAG_RE && "$J_TO" =~ $TAG_RE && "$J_FROM" != "$J_TO" ]] || return 1
+  (($(phase_rank "$J_PHASE") > 0)) || return 1
+  [[ -z "$J_SHA" || "$J_SHA" =~ ^[0-9a-f]{40}$ ]] || return 1
+  if [[ "$J_KIND" == update ]]; then
+    [[ "$J_PRE_COPY" == "$PRE_DIR"/price-checker-*.db && "$J_PRE_COPY" != *..* ]] || return 1
+    [[ -z "$J_STAGED" || ("$J_STAGED" == "$DATA_DIR"/.rollback-*.db && "$J_STAGED" != *..*) ]] || return 1
+    [[ -z "$J_ASIDE" || ("$J_ASIDE" == "$DATA_DIR"/failed-update-* && "$J_ASIDE" != *..*) ]] || return 1
+  elif (($(phase_rank "$J_PHASE") > 5)); then
+    return 1
+  fi
+  return 0
+}
+
+# --- Health ---------------------------------------------------------------------------
 # Health probe: sets PROBE_CODE, PROBE_STATUS, PROBE_VERSION.
 probe() {
   local f body
@@ -274,30 +431,60 @@ probe() {
   fi
 }
 probe_healthy() { [[ "$PROBE_CODE" == "200" && "$PROBE_STATUS" =~ ^(ok|degraded)$ ]]; }
+probe_desc() { echo "HTTP ${PROBE_CODE}, status ${PROBE_STATUS:-none}${PROBE_VERSION:+, version ${PROBE_VERSION}}"; }
 
-# Poll health until it is good or TIMEOUT passes. $2: expected version (without the
-# "v") or empty. Sets VERIFY_REASON on failure.
-wait_healthy() {
-  local timeout="$1" expect="${2:-}" deadline
-  deadline=$((SECONDS + timeout))
+# The answer must come from release $1: same version, and a version is required from
+# FIRST_VERSIONED_TAG on (an older release, e.g. a rollback target, may report none).
+version_matches() {
+  local tag="$1"
+  if [[ -z "$PROBE_VERSION" ]]; then
+    if ver_ge "$tag" "$FIRST_VERSIONED_TAG"; then
+      VERIFY_REASON="health answered without a version; ${tag} must report ${tag#v}"
+      return 1
+    fi
+    return 0
+  fi
+  if [[ "$PROBE_VERSION" != "${tag#v}" ]]; then
+    VERIFY_REASON="health answered for version ${PROBE_VERSION}, expected ${tag#v}"
+    return 1
+  fi
+}
+
+# Verify release $1: a healthy answer within VERIFY_TIMEOUT, then VERIFY_PROBES healthy
+# answers in a row, VERIFY_PROBE_INTERVAL apart (a crash loop fails it). VERIFY_REASON
+# says why on failure.
+verify_release() {
+  local tag="$1" deadline n
+  deadline=$((SECONDS + VERIFY_TIMEOUT))
   VERIFY_REASON=""
   while :; do
-    touch_flag
+    touch_flags
     probe
     if probe_healthy; then
-      if [[ -n "$expect" && -n "$PROBE_VERSION" && "$PROBE_VERSION" != "$expect" ]]; then
-        VERIFY_REASON="health answered for version ${PROBE_VERSION}, expected ${expect}"
-        return 1
-      fi
-      log "health: HTTP ${PROBE_CODE}, status ${PROBE_STATUS}${PROBE_VERSION:+, version ${PROBE_VERSION}}"
-      return 0
+      version_matches "$tag" || return 1
+      break
     fi
     if ((SECONDS >= deadline)); then
-      VERIFY_REASON="no healthy answer within ${timeout}s (last: HTTP ${PROBE_CODE}, status ${PROBE_STATUS:-none})"
+      VERIFY_REASON="no healthy answer within ${VERIFY_TIMEOUT}s (last: $(probe_desc))"
       return 1
     fi
     sleep "$VERIFY_INTERVAL"
   done
+  n=1
+  log "health: probe $n/$VERIFY_PROBES: $(probe_desc)"
+  while ((n < VERIFY_PROBES)); do
+    sleep "$VERIFY_PROBE_INTERVAL"
+    touch_flags
+    probe
+    n=$((n + 1))
+    if ! probe_healthy; then
+      VERIFY_REASON="health probe $n/$VERIFY_PROBES failed after a healthy answer ($(probe_desc)): not staying up"
+      return 1
+    fi
+    version_matches "$tag" || return 1
+    log "health: probe $n/$VERIFY_PROBES: $(probe_desc)"
+  done
+  return 0
 }
 
 # Stop the service and confirm it is no longer active.
@@ -307,16 +494,439 @@ stop_service() {
   return 0
 }
 
+# Bookkeeping in STATE_DIR is never fatal: a full /var must not stop a rollback.
 failed_tag_add() {
   [[ "$DRY_RUN" == 1 ]] && return 0
-  grep -qxF -- "$1" "$FAILED_TAGS_FILE" 2>/dev/null || echo "$1" >>"$FAILED_TAGS_FILE"
+  if grep -qxF -- "$1" "$FAILED_TAGS_FILE" 2>/dev/null; then return 0; fi
+  if ! { printf '%s\n' "$1" >>"$FAILED_TAGS_FILE"; } 2>/dev/null; then
+    log "WARNING: could not record $1 in $FAILED_TAGS_FILE (disk full?); a later run may try it again"
+  fi
+  return 0
 }
 failed_tag_remove() {
-  [[ -f "$FAILED_TAGS_FILE" ]] || return 0
-  grep -vxF -- "$1" "$FAILED_TAGS_FILE" >"$FAILED_TAGS_FILE.new" || true
-  mv -f -- "$FAILED_TAGS_FILE.new" "$FAILED_TAGS_FILE"
+  [[ "$DRY_RUN" == 1 ]] && return 0
+  grep -qxF -- "$1" "$FAILED_TAGS_FILE" 2>/dev/null || return 0
+  local rest tmp="$FAILED_TAGS_FILE.new"
+  rest="$(grep -vxF -- "$1" "$FAILED_TAGS_FILE" 2>/dev/null || true)"
+  if { printf '%s' "${rest:+$rest$'\n'}" >"$tmp" && mv -f -- "$tmp" "$FAILED_TAGS_FILE"; } 2>/dev/null; then
+    return 0
+  fi
+  rm -f -- "$tmp" 2>/dev/null || true
+  log "WARNING: could not remove $1 from $FAILED_TAGS_FILE; remove that line by hand"
+  return 0
 }
 is_failed_tag() { grep -qxF -- "$1" "$FAILED_TAGS_FILE" 2>/dev/null; }
+
+db_files_present() { # any of the live database files
+  local f
+  for f in "$DB" "$DB-wal" "$DB-shm"; do
+    if as_app test -e "$f" || as_app test -L "$f"; then return 0; fi
+  done
+  return 1
+}
+quick_check() { # $1 database file (read as the app user); prints the result
+  as_app sqlite3 "$1" "PRAGMA quick_check;" 2>&1 || true
+}
+
+# --- Pruning and ops scripts -----------------------------------------------------------
+prune_releases() {
+  local -a tags=() keep=()
+  local d t cur prev
+  cur="$(release_of "$CURRENT_LINK")"
+  prev="$(release_of "$PREVIOUS_LINK")"
+  for d in "$RELEASES"/*/; do
+    t="$(basename -- "$d")"
+    [[ "$t" =~ $TAG_RE ]] && tags+=("$t")
+  done
+  ((${#tags[@]})) || return 0
+  [[ -n "$cur" ]] && keep+=("$cur")
+  [[ -n "$prev" && "$prev" != "$cur" ]] && keep+=("$prev")
+  while IFS= read -r t; do # newest first
+    ((${#keep[@]} < KEEP_RELEASES)) || break
+    [[ " ${keep[*]} " == *" $t "* ]] || keep+=("$t")
+  done < <(printf '%s\n' "${tags[@]}" | sort -rV)
+  for t in "${tags[@]}"; do
+    [[ " ${keep[*]} " == *" $t "* ]] && continue
+    [[ "$t" == "$cur" || "$t" == "$prev" ]] && continue # belt and braces
+    log "pruning release $t"
+    rm -rf -- "${RELEASES:?}/$t"
+  done
+  log "releases kept (${#keep[@]}): ${keep[*]}"
+}
+# Newest KEEP_DB_BACKUPS pre-update copies; never the last one, never one a pending
+# switch journal refers to.
+prune_db_copies() {
+  local -a files=()
+  local f i excess
+  while IFS= read -r f; do files+=("$f"); done < <(as_app find "$PRE_DIR" -maxdepth 1 -type f -name 'price-checker-*.db' | sort)
+  excess=$((${#files[@]} - KEEP_DB_BACKUPS))
+  for ((i = 0; i < excess && i < ${#files[@]} - 1; i++)); do
+    [[ -e "$JOURNAL" && "${files[$i]}" == "$J_PRE_COPY" ]] && continue
+    log "pruning pre-update copy ${files[$i]}"
+    as_app rm -f -- "${files[$i]}"
+  done
+}
+# Newest KEEP_FAILED_DB failed-update-* directories (database files of rolled-back
+# updates); the newest is always kept.
+prune_failed_dirs() {
+  local -a dirs=()
+  local d i excess
+  while IFS= read -r d; do dirs+=("$d"); done < <(as_app find "$DATA_DIR" -mindepth 1 -maxdepth 1 -type d -name 'failed-update-*' | sort)
+  excess=$((${#dirs[@]} - KEEP_FAILED_DB))
+  for ((i = 0; i < excess && i < ${#dirs[@]} - 1; i++)); do
+    [[ -e "$JOURNAL" && "${dirs[$i]}" == "$J_ASIDE" ]] && continue
+    log "pruning ${dirs[$i]}"
+    as_app rm -rf -- "${dirs[$i]}"
+  done
+}
+# Root-owned copies of the ops scripts, from the commit the release was built from.
+install_ops_scripts() { # $1 commit
+  [[ -d "$OPS_BIN" && "$1" =~ ^[0-9a-f]{40}$ ]] || return 0
+  local f dest tmp
+  mkdir -p -- "$OPS_BIN/lib"
+  for f in auto-update.sh health-alert.sh backup-db.sh lib/notify.sh; do
+    dest="$OPS_BIN/$f"
+    tmp="$dest.new-$$"
+    if ! git --git-dir="$MIRROR" show "$1:scripts/$f" >"$tmp" 2>/dev/null || ! bash -n "$tmp"; then
+      rm -f -- "$tmp"
+      log "WARNING: could not install scripts/$f from ${1:0:12} into $OPS_BIN; keeping the old copy"
+      continue
+    fi
+    if cmp -s -- "$tmp" "$dest"; then
+      rm -f -- "$tmp"
+      continue
+    fi
+    chmod 755 -- "$tmp"
+    mv -f -- "$tmp" "$dest"
+    log "installed scripts/$f from ${1:0:12} into $OPS_BIN"
+  done
+}
+housekeeping() {
+  prune_releases || log "WARNING: pruning releases failed"
+  prune_db_copies || log "WARNING: pruning pre-update copies failed"
+  prune_failed_dirs || log "WARNING: pruning failed-update directories failed"
+  find "$STATE_DIR/logs" -maxdepth 1 -type f -name 'run-*.log' 2>/dev/null | sort | head -n -30 | xargs -r rm -f -- || true
+}
+
+# --- Switch steps ------------------------------------------------------------------------
+# FROM, TO, PRE_COPY, SHA are set by the caller (fresh update or a resumed journal).
+FROM="" TO="" PRE_COPY="" SHA=""
+UPDATE_RESULT=""
+
+finish_exit() { # $1 exit code: leave the switch deliberately
+  SWITCH_ACTIVE=0
+  exit "$1"
+}
+
+# Nothing switched yet (or the switch never started the new release): back on FROM with
+# the database untouched.
+abort_before_switch() {
+  log "ERROR: $1"
+  as_app rm -f -- "$PRE_COPY" "$PRE_COPY-journal" "$PRE_COPY-wal" "$PRE_COPY-shm" 2>/dev/null || true
+  local note="restarted on ${FROM}" rc=1
+  if ! point_link "$CURRENT_LINK" "$FROM"; then
+    note="could NOT point current back at ${FROM}"
+    rc=2
+  else
+    svc start "$SERVICE" || true
+    if ! verify_release "$FROM"; then
+      note="restarted on ${FROM} but NOT healthy: ${VERIFY_REASON}"
+      rc=2
+    fi
+  fi
+  sync_pause_clear
+  journal_clear
+  clear_flag
+  if ((rc == 2)); then
+    send "[${ALERT_NAME}] URGENT: update to ${TO} aborted: $1 (${note}). Needs a human. Log: $(log_tail 8)" \
+      "Price checker update aborted" "rotating_light" "urgent"
+  else
+    send "[${ALERT_NAME}] Update to ${TO} aborted: $1 (${note}). Log: $(log_tail 8)" \
+      "Price checker update aborted" "warning" "high"
+  fi
+  finish_exit "$rc"
+}
+
+snapshot_db() { # VACUUM INTO the pre-update copy; quick_check it
+  local sq="'" check
+  as_app rm -f -- "$PRE_COPY" "$PRE_COPY-journal" || return 1
+  as_app sqlite3 -cmd ".timeout 30000" "$DB" "VACUUM INTO '${PRE_COPY//$sq/$sq$sq}'" || {
+    SNAPSHOT_REASON="pre-update database copy (VACUUM INTO) failed"
+    return 1
+  }
+  as_app sqlite3 "$PRE_COPY" "PRAGMA journal_mode=DELETE;" >/dev/null || {
+    SNAPSHOT_REASON="could not set the journal mode of the pre-update copy"
+    return 1
+  }
+  check="$(quick_check "$PRE_COPY")"
+  [[ "$check" == "ok" ]] || {
+    SNAPSHOT_REASON="quick_check on the pre-update copy: $(printf '%s' "$check" | head -n 3)"
+    return 1
+  }
+}
+
+update_switch() { # fresh update: everything built and checked
+  J_KIND=update J_FROM="$FROM" J_TO="$TO" J_SHA="$SHA" J_PRE_COPY="$PRE_COPY" J_STAGED="" J_ASIDE="" J_REASON=""
+  set_flag "$FROM -> $TO"
+  sync_pause_set "$FROM -> $TO" || {
+    clear_flag
+    die "could not write the sync pause flag $SYNC_PAUSE_FILE; not starting the switch"
+  }
+  if ! journal_write stopping; then
+    sync_pause_clear
+    clear_flag
+    die "could not write the switch journal $JOURNAL; not starting the switch"
+  fi
+  SWITCH_ACTIVE=1
+  log "stopping $SERVICE"
+  stop_service || abort_before_switch "could not stop $SERVICE"
+  journal_write stopped || true
+  log "copying the database to $PRE_COPY"
+  touch_flags
+  SNAPSHOT_REASON=""
+  snapshot_db || abort_before_switch "${SNAPSHOT_REASON:-pre-update database copy failed}"
+  journal_write snapshotted || true
+  touch_flags
+  log "switching current: $FROM -> $TO"
+  point_link "$CURRENT_LINK" "$TO" || abort_before_switch "could not repoint $CURRENT_LINK"
+  journal_write switched || true
+  log "starting $SERVICE on $TO (migrations run on first start)"
+  START_OK=1
+  svc start "$SERVICE" || START_OK=0
+  journal_write started || true
+  verify_and_finish
+}
+
+verify_and_finish() {
+  if ((START_OK)) && verify_release "$TO"; then
+    journal_write verified || true
+    commit_update
+  else
+    ((START_OK)) || VERIFY_REASON="systemctl start $SERVICE failed"
+    log "ERROR: $TO failed verification: $VERIFY_REASON"
+    local jt
+    jt="$(service_journal_tail)"
+    [[ -n "$jt" ]] && log "service log: $jt"
+    J_REASON="$VERIFY_REASON"
+    rollback_update
+  fi
+}
+
+commit_update() {
+  point_link "$PREVIOUS_LINK" "$FROM" || log "WARNING: could not repoint $PREVIOUS_LINK"
+  failed_tag_remove "$TO"
+  sync_pause_clear
+  journal_clear
+  clear_flag
+  SWITCH_ACTIVE=0
+  alert_reset
+  log "updated $FROM -> $TO"
+  send "[${ALERT_NAME}] Updated ${FROM} → ${TO}" "Price checker updated" "arrow_up" "default"
+  rm -f -- "$NOTIFIED_FILE" 2>/dev/null || true
+  UPDATE_RESULT=ok
+}
+
+rollback_fail() {
+  log "ERROR: rollback failed: $1"
+  local db_note="the database was restored"
+  if (($(phase_rank "$J_PHASE") < $(phase_rank rb-restored))); then
+    db_note="the database was NOT restored (live files untouched or moved to ${J_ASIDE:-?})"
+  fi
+  clear_flag # let health-alert.sh report the outage from now on
+  send "[${ALERT_NAME}] URGENT: update to ${TO} failed (${J_REASON}) and the rollback to ${FROM} failed: $1; ${db_note}. The journal ${JOURNAL} is kept: fix the cause, then run: sudo ${OPS_BIN}/auto-update.sh --rollback (resumes the rollback). Log: $(log_tail 10)" \
+    "Price checker rollback FAILED" "rotating_light" "urgent"
+  finish_exit 2
+}
+
+# Restore the pre-update copy, resumable at every step. The copy is staged next to the
+# database (same filesystem) and quick_checked before any live file is moved; the
+# switch itself is a rename.
+restore_db() {
+  local entry check f
+  entry="$(phase_rank "$J_PHASE")"
+  if ((entry >= $(phase_rank rb-restored))); then
+    log "database already restored"
+    return 0
+  fi
+  if ((entry >= $(phase_rank rb-staged))) && ! as_app test -e "$J_STAGED"; then
+    # Staged earlier and gone: the final rename happened.
+    check="$(quick_check "$DB")"
+    if [[ "$check" == "ok" ]]; then
+      log "database already restored (interrupted after the rename)"
+      return 0
+    fi
+    log "WARNING: staged copy gone and $DB not usable ($check); staging again"
+    entry=0
+  fi
+  if ((entry < $(phase_rank rb-staged))); then
+    as_app test -f "$PRE_COPY" || {
+      RESTORE_REASON="pre-update copy $PRE_COPY is missing"
+      return 1
+    }
+    as_app rm -f -- "$J_STAGED" "$J_STAGED.part" || true
+    log "staging $PRE_COPY as $J_STAGED"
+    if ! as_app cp -- "$PRE_COPY" "$J_STAGED.part"; then
+      as_app rm -f -- "$J_STAGED.part" || true
+      RESTORE_REASON="could not stage the pre-update copy in $DATA_DIR (disk full?); live database files untouched"
+      return 1
+    fi
+    check="$(quick_check "$J_STAGED.part")"
+    if [[ "$check" != "ok" ]]; then
+      as_app rm -f -- "$J_STAGED.part" || true
+      RESTORE_REASON="the staged copy failed quick_check ($(printf '%s' "$check" | head -n 2)); live database files untouched"
+      return 1
+    fi
+    as_app mv -f -- "$J_STAGED.part" "$J_STAGED" || {
+      RESTORE_REASON="could not rename the staged copy"
+      return 1
+    }
+    journal_write rb-staged || true
+  fi
+  as_app mkdir -p -m 700 -- "$J_ASIDE" || {
+    RESTORE_REASON="could not create $J_ASIDE"
+    return 1
+  }
+  journal_write rb-aside || true
+  for f in "$DB" "$DB-wal" "$DB-shm"; do
+    if as_app test -e "$f" || as_app test -L "$f"; then
+      as_app mv --backup=numbered -- "$f" "$J_ASIDE/" || {
+        RESTORE_REASON="could not move $f aside"
+        return 1
+      }
+      crash_point rb-aside-partial
+    fi
+  done
+  if db_files_present; then
+    RESTORE_REASON="database files are still in $DATA_DIR after moving them aside"
+    return 1
+  fi
+  log "moved the failed database files to $J_ASIDE"
+  as_app mv -- "$J_STAGED" "$DB" || {
+    RESTORE_REASON="could not rename $J_STAGED to $DB"
+    return 1
+  }
+  as_app chmod 600 -- "$DB" || true
+  log "restored the database from $PRE_COPY"
+  return 0
+}
+
+rollback_update() { # roll TO back to FROM; resumable from any rollback phase
+  if (($(phase_rank "$J_PHASE") < $(phase_rank rollback))); then
+    J_STAGED="$DATA_DIR/.rollback-$STAMP.db"
+    J_ASIDE="$DATA_DIR/failed-update-$STAMP-$TO"
+    journal_write rollback || true
+  fi
+  log "rolling back to $FROM"
+  touch_flags
+  stop_service || rollback_fail "could not stop $SERVICE"
+  (($(phase_rank "$J_PHASE") >= $(phase_rank rb-stopped))) || journal_write rb-stopped || true
+  point_link "$CURRENT_LINK" "$FROM" || rollback_fail "could not repoint $CURRENT_LINK to $FROM"
+  (($(phase_rank "$J_PHASE") >= $(phase_rank rb-switched))) || journal_write rb-switched || true
+  RESTORE_REASON=""
+  restore_db || rollback_fail "${RESTORE_REASON:-database restore failed} (app left stopped)"
+  (($(phase_rank "$J_PHASE") >= $(phase_rank rb-restored))) || journal_write rb-restored || true
+  svc start "$SERVICE" || rollback_fail "systemctl start $SERVICE failed on $FROM"
+  (($(phase_rank "$J_PHASE") >= $(phase_rank rb-started))) || journal_write rb-started || true
+  verify_release "$FROM" || rollback_fail "$FROM is not healthy either: $VERIFY_REASON"
+  # Recovered. Bookkeeping now, and never fatal.
+  failed_tag_add "$TO"
+  sync_pause_clear
+  journal_clear
+  clear_flag
+  SWITCH_ACTIVE=0
+  log "rolled back to $FROM"
+  send "[${ALERT_NAME}] Update to ${TO} failed health check, rolled back to ${FROM}: ${J_REASON}. ${TO} is skipped until a newer tag or --retry-failed. Syncs were paused (503) during the update; Celigo retries them. Failed database files: ${J_ASIDE}. Log: $(log_tail 10)" \
+    "Price checker update rolled back" "warning" "high"
+  UPDATE_RESULT=rolledback
+}
+
+# --rollback: code only. FROM is the release being abandoned, TO the target.
+manual_rollback_finish() {
+  if ! stop_service; then
+    journal_clear
+    clear_flag
+    send "[${ALERT_NAME}] URGENT: manual rollback ${FROM} → ${TO}: could not stop ${SERVICE} (current -> $(release_of "$CURRENT_LINK")). Needs a human." \
+      "Price checker rollback FAILED" "rotating_light" "urgent"
+    log "ERROR: could not stop $SERVICE; current -> $(release_of "$CURRENT_LINK")"
+    finish_exit 2
+  fi
+  (($(phase_rank "$J_PHASE") >= $(phase_rank stopped))) || journal_write stopped || true
+  if ! point_link "$CURRENT_LINK" "$TO"; then
+    svc start "$SERVICE" || true
+    journal_clear
+    clear_flag
+    send "[${ALERT_NAME}] URGENT: manual rollback ${FROM} → ${TO}: could not repoint ${CURRENT_LINK}; restarted on $(release_of "$CURRENT_LINK"). Needs a human." \
+      "Price checker rollback FAILED" "rotating_light" "urgent"
+    finish_exit 2
+  fi
+  point_link "$PREVIOUS_LINK" "$FROM" || log "WARNING: could not repoint $PREVIOUS_LINK"
+  journal_write switched || true
+  svc start "$SERVICE" || true
+  journal_write started || true
+  local ok=0
+  verify_release "$TO" && ok=1
+  failed_tag_add "$FROM"
+  journal_clear
+  clear_flag
+  SWITCH_ACTIVE=0
+  if ((ok)); then
+    send "[${ALERT_NAME}] Rolled back by hand: ${FROM} → ${TO}. ${FROM} is skipped by nightly updates until it is removed from ${FAILED_TAGS_FILE}." \
+      "Price checker rolled back" "leftwards_arrow_with_hook" "default"
+    exit 0
+  fi
+  log "ERROR: $TO is not healthy after the rollback: $VERIFY_REASON"
+  send "[${ALERT_NAME}] URGENT: manual rollback ${FROM} → ${TO} is not healthy (${VERIFY_REASON}). Needs a human." \
+    "Price checker rollback FAILED" "rotating_light" "urgent"
+  exit 2
+}
+
+# Resolve an interrupted switch. $1: forward (normal run: verify a started release and
+# commit it, or roll back) or back (--rollback: never commit; roll back).
+resume_journal() {
+  local direction="$1" rank
+  if ! journal_read; then
+    send "[${ALERT_NAME}] URGENT: auto-update found an unreadable switch journal ${JOURNAL}; not touching anything. Needs a human." \
+      "Price checker update blocked" "rotating_light" "urgent"
+    die "the switch journal $JOURNAL is unreadable or invalid; check the app and remove it by hand"
+  fi
+  FROM="$J_FROM" TO="$J_TO" PRE_COPY="$J_PRE_COPY" SHA="$J_SHA"
+  rank="$(phase_rank "$J_PHASE")"
+  log "found an interrupted switch ($J_KIND $FROM -> $TO, phase $J_PHASE, last written $J_UPDATED); resolving it first"
+  if [[ "$DRY_RUN" == 1 ]]; then
+    log "would resume it ($direction); nothing else would be done this run"
+    exit 0
+  fi
+  set_flag "resume $FROM -> $TO"
+  SWITCH_ACTIVE=1
+  if [[ "$J_KIND" == manual ]]; then
+    manual_rollback_finish
+  fi
+  [[ -n "$J_REASON" ]] || J_REASON="an earlier run was interrupted (phase $J_PHASE)"
+  if ((rank <= $(phase_rank snapshotted))); then
+    abort_before_switch "an earlier run was interrupted before the switch (phase $J_PHASE)"
+  fi
+  sync_pause_set "resume $FROM -> $TO" || log "WARNING: could not refresh $SYNC_PAUSE_FILE"
+  if ((rank >= $(phase_rank rollback))); then
+    rollback_update
+  elif [[ "$direction" == back ]]; then
+    J_REASON="rollback requested (--rollback) while ${TO} was not yet verified"
+    rollback_update
+  else
+    # switched / started / verified: finish the verification.
+    if ! point_link "$CURRENT_LINK" "$TO"; then
+      J_REASON="could not point $CURRENT_LINK at $TO while resuming"
+      rollback_update
+      return 0
+    fi
+    START_OK=1
+    if ! svc is-active --quiet "$SERVICE"; then
+      log "starting $SERVICE on $TO"
+      svc start "$SERVICE" || START_OK=0
+    fi
+    (($(phase_rank "$J_PHASE") >= $(phase_rank started))) || journal_write started || true
+    verify_and_finish
+  fi
+}
 
 # --- Start ---------------------------------------------------------------------------
 if [[ "$DRY_RUN" == 1 ]]; then
@@ -327,16 +937,11 @@ else
   mkdir -p -- "$STATE_DIR/logs"
   chmod 700 -- "$STATE_DIR"
   RUN_LOG="$STATE_DIR/logs/run-$STAMP.log"
-  : >"$RUN_LOG"
+  : >"$RUN_LOG" 2>/dev/null || RUN_LOG=""
 fi
 
-[[ -d "$RELEASES" && -L "$CURRENT_LINK" ]] || die "$APP_BASE is not a release-directory install (no releases/ or current link); run scripts/migrate-to-release-layout.sh first"
-[[ -d "$MIRROR" ]] || die "no repository mirror at $MIRROR; run scripts/migrate-to-release-layout.sh first"
-CURRENT_TAG="$(release_of "$CURRENT_LINK")"
-[[ -n "$CURRENT_TAG" ]] || die "$CURRENT_LINK does not point at a release directory"
-PREVIOUS_TAG="$(release_of "$PREVIOUS_LINK")"
-
 # --- Lock ----------------------------------------------------------------------------
+# Everything below reads the install's state only after the lock is held.
 if [[ "$DRY_RUN" == 1 ]]; then
   if [[ -e "$LOCK_FILE" ]] && ! flock -n "$LOCK_FILE" true 2>/dev/null; then
     log "the deploy lock is held right now (backup, update or manual deploy); a real run would wait up to ${LOCK_WAIT}s"
@@ -349,40 +954,62 @@ else
   fi
 fi
 
+[[ -d "$RELEASES" && -L "$CURRENT_LINK" ]] || die "$APP_BASE is not a release-directory install (no releases/ or current link); run scripts/migrate-to-release-layout.sh first"
+[[ -d "$MIRROR" ]] || die "no repository mirror at $MIRROR; run scripts/migrate-to-release-layout.sh first"
+
+if [[ "$DRY_RUN" == 0 ]]; then
+  # shared/ is closed to everyone but root and the app group (the build user is not in it).
+  chown_root "root:$APP_GROUP" "$SHARED"
+  chmod 750 -- "$SHARED"
+  install -d -m 750 -- "$SHARED_STATE"
+  chown_root "root:$APP_GROUP" "$SHARED_STATE"
+  chmod 755 -- "$RELEASES"
+  # The mirror is root's alone; the build gets the tree through git archive.
+  if [[ -d "$MIRROR" ]]; then chmod 700 -- "$MIRROR"; fi
+fi
+
+# --- Interrupted switch --------------------------------------------------------------
+if [[ -e "$JOURNAL" ]]; then
+  if [[ "$DO_ROLLBACK" == 1 ]]; then resume_journal back; else resume_journal forward; fi
+  housekeeping
+  if [[ "$UPDATE_RESULT" == ok ]]; then
+    install_ops_scripts "$SHA" || log "WARNING: installing ops scripts failed"
+    exit 0
+  fi
+  exit 1
+fi
+if [[ "$AUTO_UPDATE" == "off" && "$DO_ROLLBACK" == 0 ]]; then
+  log "AUTO_UPDATE=off; nothing to do"
+  exit 0
+fi
+
+CURRENT_TAG="$(release_of "$CURRENT_LINK")"
+[[ -n "$CURRENT_TAG" ]] || die "$CURRENT_LINK does not point at a release directory"
+[[ "$CURRENT_TAG" =~ $TAG_RE ]] || die "$CURRENT_LINK points at '$CURRENT_TAG', not a vX.Y.Z release"
+PREVIOUS_TAG="$(release_of "$PREVIOUS_LINK")"
+
 # --- Manual rollback -----------------------------------------------------------------
 if [[ "$DO_ROLLBACK" == 1 ]]; then
   [[ -n "$PREVIOUS_TAG" ]] || die "no previous release ($PREVIOUS_LINK is missing or broken); nothing to roll back to"
+  [[ "$PREVIOUS_TAG" =~ $TAG_RE ]] || die "$PREVIOUS_LINK points at '$PREVIOUS_TAG', not a vX.Y.Z release"
   [[ "$PREVIOUS_TAG" != "$CURRENT_TAG" ]] || die "previous and current are both $CURRENT_TAG"
+  FROM="$CURRENT_TAG" TO="$PREVIOUS_TAG"
   if [[ "$DRY_RUN" == 1 ]]; then
-    log "would stop $SERVICE, point current at $PREVIOUS_TAG (now $CURRENT_TAG), start it and check health"
-    log "would record $CURRENT_TAG as failed so nightly runs skip it; the database is NOT restored"
+    log "would stop $SERVICE, point current at $TO (now $FROM), start it and check health"
+    log "would record $FROM as failed so nightly runs skip it; the database is NOT restored"
     exit 0
   fi
-  log "rolling back: $CURRENT_TAG -> $PREVIOUS_TAG (code only; the database is not restored)"
-  set_flag "rollback $CURRENT_TAG -> $PREVIOUS_TAG"
-  IN_SWITCH=1
-  stop_service || die "could not stop $SERVICE"
-  point_link "$CURRENT_LINK" "$PREVIOUS_TAG" || die "could not repoint $CURRENT_LINK"
-  point_link "$PREVIOUS_LINK" "$CURRENT_TAG" || log "WARNING: could not repoint $PREVIOUS_LINK"
-  failed_tag_add "$CURRENT_TAG"
-  svc start "$SERVICE" || true
-  if wait_healthy "$VERIFY_TIMEOUT" "${PREVIOUS_TAG#v}"; then
-    IN_SWITCH=0
-    clear_flag
-    send "[${ALERT_NAME}] Rolled back by hand: ${CURRENT_TAG} → ${PREVIOUS_TAG}. ${CURRENT_TAG} is skipped by nightly updates until it is removed from ${FAILED_TAGS_FILE}." \
-      "Price checker rolled back" "leftwards_arrow_with_hook" "default"
-    exit 0
-  fi
-  IN_SWITCH=0
-  clear_flag
-  log "ERROR: $PREVIOUS_TAG is not healthy after the rollback: $VERIFY_REASON"
-  send "[${ALERT_NAME}] URGENT: manual rollback ${CURRENT_TAG} → ${PREVIOUS_TAG} is not healthy (${VERIFY_REASON}). Needs a human." \
-    "Price checker rollback FAILED" "rotating_light" "urgent"
-  exit 2
+  log "rolling back: $FROM -> $TO (code only; the database is not restored)"
+  J_KIND=manual J_FROM="$FROM" J_TO="$TO" J_SHA="" J_PRE_COPY="" J_STAGED="" J_ASIDE="" J_REASON="--rollback"
+  set_flag "rollback $FROM -> $TO"
+  journal_write stopping || die "could not write the switch journal $JOURNAL"
+  SWITCH_ACTIVE=1
+  manual_rollback_finish
 fi
 
 # --- Pick the release ----------------------------------------------------------------
 GIT_Q="$MIRROR" # repository the tags are read from
+fetch_refspecs=("+refs/heads/$MAIN_BRANCH:refs/heads/$MAIN_BRANCH" '+refs/tags/*:refs/tags/*')
 if [[ "$DRY_RUN" == 1 ]]; then
   # Fetch into a throwaway repository that borrows the mirror's objects, so the mirror
   # itself is not changed.
@@ -390,49 +1017,81 @@ if [[ "$DRY_RUN" == 1 ]]; then
   TMP_ITEMS+=("$GIT_Q")
   git init -q --bare "$GIT_Q"
   echo "$MIRROR/objects" >"$GIT_Q/objects/info/alternates"
-  origin_url="$(git --git-dir="$MIRROR" config --get remote.origin.url)" || die "the mirror has no origin remote"
-  if ! git --git-dir="$GIT_Q" fetch -q --no-tags "$origin_url" "+refs/heads/$MAIN_BRANCH:refs/heads/$MAIN_BRANCH" '+refs/tags/*:refs/tags/*' 2>&1; then
-    die "git fetch from origin failed"
-  fi
-else
-  if ! fetch_out="$(git --git-dir="$MIRROR" fetch -q --prune origin 2>&1)"; then
-    log "git fetch: $fetch_out"
-    send "[${ALERT_NAME}] Auto-update could not check for new releases: git fetch from GitHub failed. $(log_tail 3)" \
-      "Price checker update check failed" "warning" "default"
-    die "git fetch from origin failed"
-  fi
+fi
+log "fetching $MAIN_BRANCH and tags from $REPO_URL"
+fetch_rc=0
+fetch_out="$(timeout "$FETCH_TIMEOUT" git --git-dir="$GIT_Q" fetch -q --prune --no-tags "$REPO_URL" "${fetch_refspecs[@]}" 2>&1)" || fetch_rc=$?
+if ((fetch_rc != 0)); then
+  ((fetch_rc == 124)) && fetch_out="timed out after ${FETCH_TIMEOUT}s"
+  log "git fetch from $REPO_URL: $fetch_out"
+  alert_once "fetch" "[${ALERT_NAME}] Auto-update could not check for new releases: git fetch failed ($(printf '%s' "$fetch_out" | head -n 1 | cut -c 1-200))." \
+    "Price checker update check failed" "warning" "default"
+  die "git fetch from $REPO_URL failed"
 fi
 git --git-dir="$GIT_Q" rev-parse -q --verify "refs/heads/$MAIN_BRANCH^{commit}" >/dev/null ||
   die "the mirror has no $MAIN_BRANCH branch"
 
+if [[ "$VERIFY_SIGNATURES" == 1 ]]; then
+  if [[ -z "$ALLOWED_SIGNERS" ]] || ! trusted_file "$ALLOWED_SIGNERS"; then
+    alert_once "signers" "[${ALERT_NAME}] Auto-update refused to run: AUTO_UPDATE_VERIFY_SIGNATURES=1 but AUTO_UPDATE_ALLOWED_SIGNERS ('${ALLOWED_SIGNERS}') is not a root-owned file." \
+      "Price checker update blocked" "warning" "high"
+    die "AUTO_UPDATE_VERIFY_SIGNATURES=1 needs AUTO_UPDATE_ALLOWED_SIGNERS: a root-owned allowed-signers file, not writable by others"
+  fi
+  command -v ssh-keygen >/dev/null 2>&1 || die "AUTO_UPDATE_VERIFY_SIGNATURES=1 needs ssh-keygen"
+  log "tag signatures are verified against $ALLOWED_SIGNERS"
+else
+  log "tag signatures are not verified (AUTO_UPDATE_VERIFY_SIGNATURES is off in $CONF_FILE)"
+fi
+tag_signed() {
+  git --git-dir="$GIT_Q" -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$ALLOWED_SIGNERS" \
+    verify-tag -- "$1" >/dev/null 2>&1
+}
+
+# Highest first; the first tag that passes every check wins. A tag that fails one is
+# skipped and never blocks a lower valid tag.
 TARGET=""
 SKIPPED_FAILED=()
+SKIPPED_OFF_MAIN=()
+SKIPPED_UNSIGNED=()
 while IFS= read -r tag; do
   [[ "$tag" =~ $TAG_RE ]] || continue # stable vX.Y.Z only; pre-releases are ignored
-  ver_gt "$tag" "$CURRENT_TAG" || continue
+  ver_gt "$tag" "$CURRENT_TAG" || break # sorted: nothing below is newer (never a downgrade)
   if [[ -n "$AUTO_UPDATE_PIN" ]] && ver_gt "$tag" "$AUTO_UPDATE_PIN"; then continue; fi
   if [[ "$RETRY_FAILED" == 0 ]] && is_failed_tag "$tag"; then
     SKIPPED_FAILED+=("$tag")
     continue
   fi
-  TARGET="$tag" # input is sorted ascending, so the last match is the highest
-done < <(git --git-dir="$GIT_Q" for-each-ref --format='%(refname:strip=2)' refs/tags | sort -V)
+  if ! git --git-dir="$GIT_Q" merge-base --is-ancestor "refs/tags/$tag^{commit}" "refs/heads/$MAIN_BRANCH" 2>/dev/null; then
+    SKIPPED_OFF_MAIN+=("$tag")
+    continue
+  fi
+  if [[ "$VERIFY_SIGNATURES" == 1 ]] && ! tag_signed "$tag"; then
+    SKIPPED_UNSIGNED+=("$tag")
+    continue
+  fi
+  TARGET="$tag"
+  break
+done < <(git --git-dir="$GIT_Q" for-each-ref --format='%(refname:strip=2)' refs/tags | sort -rV)
 
 if ((${#SKIPPED_FAILED[@]})); then
   log "skipping ${SKIPPED_FAILED[*]}: rolled back before (run with --retry-failed, or remove from $FAILED_TAGS_FILE, to try again)"
 fi
+if ((${#SKIPPED_OFF_MAIN[@]})); then
+  log "skipping ${SKIPPED_OFF_MAIN[*]}: not reachable from $MAIN_BRANCH"
+fi
+if ((${#SKIPPED_UNSIGNED[@]})); then
+  log "skipping ${SKIPPED_UNSIGNED[*]}: no valid signature from $ALLOWED_SIGNERS"
+fi
 if [[ -z "$TARGET" ]]; then
   log "up to date: running $CURRENT_TAG${AUTO_UPDATE_PIN:+ (pinned to $AUTO_UPDATE_PIN)}"
+  alert_reset
   exit 0
 fi
 FROM="$CURRENT_TAG"
 TO="$TARGET"
-if ! git --git-dir="$GIT_Q" merge-base --is-ancestor "refs/tags/$TO^{commit}" "refs/heads/$MAIN_BRANCH"; then
-  log "ERROR: $TO is not reachable from $MAIN_BRANCH; refusing to deploy it"
-  send "[${ALERT_NAME}] Not updating to ${TO}: the tag is not on ${MAIN_BRANCH}." "Price checker update refused" "warning" "high"
-  exit 1
-fi
-log "newer release: $FROM -> $TO"
+ver_gt "$TO" "$FROM" || die "refusing to deploy $TO: not newer than $FROM" # belt and braces
+SHA="$(git --git-dir="$GIT_Q" rev-parse "refs/tags/$TO^{commit}")"
+log "newer release: $FROM -> $TO (commit $SHA)"
 
 # --- Notify-only mode ----------------------------------------------------------------
 if [[ "$AUTO_UPDATE" == "notify" ]]; then
@@ -443,249 +1102,162 @@ if [[ "$AUTO_UPDATE" == "notify" ]]; then
   else
     send "[${ALERT_NAME}] ${TO} available (running ${FROM}). AUTO_UPDATE=notify: install it with: sudo AUTO_UPDATE=on ${OPS_BIN}/auto-update.sh" \
       "Price checker ${TO} available" "package" "default"
-    echo "$TO" >"$NOTIFIED_FILE"
+    echo "$TO" >"$NOTIFIED_FILE" 2>/dev/null || log "WARNING: could not write $NOTIFIED_FILE"
   fi
   exit 0
 fi
 
 # --- Preflight -----------------------------------------------------------------------
-preflight_fail() {
-  log "ERROR: preflight: $1"
+preflight_fail() { # KEY MESSAGE
+  log "ERROR: preflight: $2"
   [[ "$DRY_RUN" == 1 ]] && exit 1
-  send "[${ALERT_NAME}] Update to ${TO} not started: $1 (live app unchanged on ${FROM})" \
+  alert_once "preflight:$1" "[${ALERT_NAME}] Update to ${TO} not started: $2 (live app unchanged on ${FROM})" \
     "Price checker update not started" "warning" "high"
   exit 1
 }
-for tool in git flock curl runuser systemctl sqlite3 du df timeout; do
-  command -v "$tool" >/dev/null 2>&1 || preflight_fail "required tool missing: $tool"
+for tool in git flock curl runuser systemctl sqlite3 du df timeout tar; do
+  command -v "$tool" >/dev/null 2>&1 || preflight_fail tools "required tool missing: $tool"
 done
-as_app env PATH="$BUILD_PATH" sh -c 'command -v npm && command -v node && command -v sqlite3' >/dev/null 2>&1 ||
-  preflight_fail "npm, node or sqlite3 is not on the build PATH for $APP_USER"
-[[ -f "$DB" ]] || preflight_fail "database not found: $DB"
-if [[ -e "$RELEASES/$TO" && "$TO" == "$PREVIOUS_TAG" ]]; then
-  preflight_fail "$RELEASES/$TO exists and is the previous release; move it away by hand first"
+id "$BUILD_USER" >/dev/null 2>&1 || preflight_fail build-user "build user $BUILD_USER does not exist (scripts/migrate-to-release-layout.sh creates it)"
+if [[ "$NON_ROOT_TEST" != 1 ]] && id -nG "$BUILD_USER" | tr ' ' '\n' | grep -qxF -- "$APP_GROUP"; then
+  preflight_fail build-user "build user $BUILD_USER is in group $APP_GROUP and could read shared/; remove it from that group"
 fi
+runuser -u "$BUILD_USER" -- env PATH="$BUILD_PATH" sh -c 'command -v npm && command -v node' >/dev/null 2>&1 ||
+  preflight_fail build-path "npm or node is not on the build PATH for $BUILD_USER"
+[[ -f "$DB" ]] || preflight_fail db "database not found: $DB"
+if [[ -e "$RELEASES/$TO" && "$TO" == "$PREVIOUS_TAG" ]]; then
+  preflight_fail previous "$RELEASES/$TO exists and is the previous release; move it away by hand first"
+fi
+pkg_version() { # version in package.json at commit $1
+  local json
+  json="$(git --git-dir="$GIT_Q" show "$1:package.json" 2>/dev/null)" || return 0
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$json" | jq -r 'if type == "object" then (.version // empty) else empty end' 2>/dev/null || true
+  else
+    printf '%s' "$json" | sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+  fi
+}
+pkg_ver="$(pkg_version "$SHA")"
+[[ "$pkg_ver" == "${TO#v}" ]] ||
+  preflight_fail version "package.json at $TO says version '${pkg_ver}', not ${TO#v}; the release was tagged without bumping the version"
+
+# Free space on each filesystem: the release and npm's cache where releases live; the
+# pre-update copy where pre-update/ lives; a staged copy for a rollback next to the
+# database. Paths on the same filesystem add up.
+declare -A NEED_KB=() DEV_PATH=()
+need_on() { # PATH KB
+  local dev
+  dev="$(stat -c %d -- "$1")" || return 1
+  NEED_KB[$dev]=$((${NEED_KB[$dev]:-0} + $2))
+  DEV_PATH[$dev]="${DEV_PATH[$dev]:-$1}"
+}
 release_kb="$(du -sk -- "$RELEASES/$CURRENT_TAG/" | awk '{print $1}')"
-db_kb="$(( ($(stat -c %s -- "$DB") + 1023) / 1024 ))"
-need_kb="$(( (release_kb + db_kb) * 12 / 10 + 262144 ))" # +20 % and 256 MiB for npm's cache
-avail_kb="$(df -Pk -- "$APP_BASE" | awk 'NR == 2 {print $4}')"
-if ((avail_kb < need_kb)); then
-  preflight_fail "not enough disk space on $APP_BASE: $((avail_kb / 1024)) MiB free, need about $((need_kb / 1024)) MiB (a release plus a database copy)"
+db_kb=0
+for f in "$DB" "$DB-wal"; do
+  if [[ -f "$f" ]]; then db_kb=$((db_kb + ($(stat -c %s -- "$f") + 1023) / 1024)); fi
+done
+need_on "$RELEASES" $((release_kb * 12 / 10 + 262144)) # +20 % and 256 MiB for npm's cache
+if [[ -d "$PRE_DIR" ]]; then need_on "$PRE_DIR" "$db_kb"; else need_on "$SHARED" "$db_kb"; fi
+need_on "$DATA_DIR" "$db_kb"
+space_log=""
+for dev in "${!NEED_KB[@]}"; do
+  p="${DEV_PATH[$dev]}"
+  avail_kb="$(df -Pk -- "$p" | awk 'NR == 2 {print $4}')"
+  space_log+=" ${p}: ${avail_kb} KiB free, need ~${NEED_KB[$dev]};"
+  if ((avail_kb < NEED_KB[$dev])); then
+    preflight_fail disk "not enough disk space on the filesystem of $p: $((avail_kb / 1024)) MiB free, need about $((NEED_KB[$dev] / 1024)) MiB (release build, pre-update copy and rollback staging: 2 x the $((db_kb / 1024)) MiB database)"
+  fi
+done
+if ! systemctl show -p Environment --value "$SERVICE" 2>/dev/null | tr ' ' '\n' | grep -qxF -- "SYNC_PAUSE_FILE=$SYNC_PAUSE_FILE"; then
+  log "WARNING: $SERVICE does not set SYNC_PAUSE_FILE=$SYNC_PAUSE_FILE; syncs accepted by a release that is then rolled back are not restored"
 fi
 probe
-probe_healthy || preflight_fail "the app is not healthy before the update (HTTP ${PROBE_CODE}, status ${PROBE_STATUS:-none})"
-log "preflight ok: ${avail_kb} KiB free, need ~${need_kb} KiB; health ${PROBE_STATUS}"
+probe_healthy || preflight_fail unhealthy "the app is not healthy before the update ($(probe_desc))"
+log "preflight ok:${space_log} health ${PROBE_STATUS}"
 
 if [[ "$DRY_RUN" == 1 ]]; then
-  log "would build $TO in $RELEASES/$TO.tmp as $APP_USER (npm ci && npm run build, SQLITE_PATH on a throwaway database)"
-  log "would stop $SERVICE, copy $DB to $PRE_DIR/ with VACUUM INTO, point current at $TO, start it and check $HEALTH_URL for up to ${VERIFY_TIMEOUT}s"
+  log "would build $TO ($SHA) in $RELEASES/$TO.tmp as $BUILD_USER (npm ci && npm run build, SQLITE_PATH on a throwaway database)"
+  log "would pause syncs ($SYNC_PAUSE_FILE), stop $SERVICE, copy $DB to $PRE_DIR/ with VACUUM INTO, point current at $TO, start it and require $VERIFY_PROBES healthy answers from $HEALTH_URL"
   log "on failure: point current back at $FROM, restore that copy (failed database files moved aside) and notify"
   exit 0
 fi
 
 # --- Build ---------------------------------------------------------------------------
-build_fail() {
-  log "ERROR: build of $TO failed: $1"
-  rm -rf -- "$RELEASES/$TO.tmp"
-  send "[${ALERT_NAME}] Update to ${TO} failed during build (live app unchanged on ${FROM}): $1. Log: $(log_tail 12)" \
+TMP_REL="$RELEASES/$TO.tmp"
+BUILD_WORK="$RELEASES/.build-$TO" # build user's HOME, npm cache and throwaway database
+build_fail() { # KEY MESSAGE
+  log "ERROR: build of $TO failed: $2"
+  rm -rf -- "$TMP_REL" "$BUILD_WORK"
+  alert_once "build:$1" "[${ALERT_NAME}] Update to ${TO} failed during build (live app unchanged on ${FROM}): $2. Log: $(log_tail 12)" \
     "Price checker update failed" "warning" "high"
   exit 1
 }
-for d in "$SHARED" "$RELEASES"; do chmod 755 -- "$d"; done
-install -d -o "$APP_USER" -g "$APP_GROUP" -m 700 -- "$PRE_DIR" "$BUILD_HOME"
+BUILD_GROUP="$(id -gn "$BUILD_USER")"
+install -d -o "$APP_USER" -g "$APP_GROUP" -m 700 -- "$PRE_DIR"
 # Leftovers from an interrupted run, and a stale copy of the target (not current or previous).
-for d in "$RELEASES"/*.tmp; do
-  [[ -d "$d" ]] && { log "removing leftover $d"; rm -rf -- "$d"; }
+for d in "$RELEASES"/*.tmp "$RELEASES"/.build-*; do
+  if [[ -e "$d" ]]; then
+    log "removing leftover $d"
+    rm -rf -- "$d"
+  fi
 done
 if [[ -e "$RELEASES/$TO" ]]; then
   log "removing stale $RELEASES/$TO (neither current nor previous); it is rebuilt from the tag"
   rm -rf -- "${RELEASES:?}/$TO"
 fi
 
-TMP_REL="$RELEASES/$TO.tmp"
-log "building $TO in $TMP_REL"
-git -c advice.detachedHead=false clone -q --no-hardlinks --depth 1 --branch "$TO" "file://$GIT_Q" "$TMP_REL" 2>&1 || build_fail "git clone of $TO failed"
-want="$(git --git-dir="$GIT_Q" rev-parse "refs/tags/$TO^{commit}")"
-got="$(git -C "$TMP_REL" rev-parse HEAD)"
-[[ "$want" == "$got" ]] || build_fail "checked-out commit $got is not $TO ($want)"
-# Keep the logo URL of releases before 1.3.0 working: public/kiosk-screensaver.png -> shared.
-mkdir -p -- "$TMP_REL/public"
-ln -sfn -- "$SHARED/public/kiosk-screensaver.png" "$TMP_REL/public/kiosk-screensaver.png"
-chown -R -- "$APP_USER:$APP_GROUP" "$TMP_REL"
+log "building $TO ($SHA) in $TMP_REL as $BUILD_USER"
+install -d -o "$BUILD_USER" -g "$BUILD_GROUP" -m 700 -- "$TMP_REL" "$BUILD_WORK" "$BUILD_WORK/home" "$BUILD_WORK/db"
+# The tree of the verified commit, unpacked by the build user (no .git in the release).
+git --git-dir="$GIT_Q" archive --format=tar "$SHA" | runuser -u "$BUILD_USER" -- tar -x -C "$TMP_REL" -f - ||
+  build_fail extract "could not unpack $SHA"
+[[ -f "$TMP_REL/package.json" ]] || build_fail extract "the release has no package.json"
 
-BUILD_DB_DIR="$(mktemp -d "${TMPDIR:-/tmp}/price-checker-build-XXXXXX")"
-TMP_ITEMS+=("$BUILD_DB_DIR")
-chown -- "$APP_USER:$APP_GROUP" "$BUILD_DB_DIR"
 # The build imports the database module, which opens and migrates SQLITE_PATH: point it
 # at a throwaway file. env -i keeps root's environment (and .env values) out of the build.
-build_rc=0
+# timeout runs the build in its own process group and kills the whole group (npm and
+# every child) on expiry, SIGKILL 60 s after SIGTERM.
+set +e
 # shellcheck disable=SC2016 # $1 is expanded by the inner sh
-as_app env -i HOME="$BUILD_HOME" PATH="$BUILD_PATH" LANG=C.UTF-8 NEXT_TELEMETRY_DISABLED=1 \
-  SQLITE_PATH="$BUILD_DB_DIR/build.db" \
-  timeout "$BUILD_TIMEOUT" sh -c 'cd "$1" && npm ci --no-audit --no-fund && npm run build' build "$TMP_REL" \
-  9>&- 2>&1 | while IFS= read -r l; do log "build: $l"; done || build_rc=$?
-((build_rc == 0)) || build_fail "npm ci / npm run build exited with status $build_rc"
-[[ -f "$TMP_REL/.next/BUILD_ID" ]] || build_fail "the build produced no .next/BUILD_ID"
-mv -T -- "$TMP_REL" "$RELEASES/$TO" || build_fail "could not rename $TMP_REL"
+timeout --kill-after=60 "$BUILD_TIMEOUT" \
+  runuser -u "$BUILD_USER" -- env -i HOME="$BUILD_WORK/home" PATH="$BUILD_PATH" LANG=C.UTF-8 \
+  NEXT_TELEMETRY_DISABLED=1 npm_config_cache="$BUILD_WORK/home/.npm" npm_config_update_notifier=false \
+  SQLITE_PATH="$BUILD_WORK/db/build.db" \
+  sh -c 'cd "$1" && npm ci --no-audit --no-fund && npm run build' build "$TMP_REL" \
+  9>&- 2>&1 | while IFS= read -r l; do log "build: $l"; done
+build_rcs=("${PIPESTATUS[@]}")
+set -e
+build_rc="${build_rcs[0]}"
+rm -rf -- "$BUILD_WORK" # npm cache and throwaway database: never kept
+case "$build_rc" in
+  0) ;;
+  124 | 137) build_fail timeout "the build did not finish within ${BUILD_TIMEOUT}s and was killed" ;;
+  *) build_fail "exit-$build_rc" "npm ci / npm run build exited with status $build_rc" ;;
+esac
+[[ -f "$TMP_REL/.next/BUILD_ID" ]] || build_fail no-build-id "the build produced no .next/BUILD_ID"
+
+# Read-only for the app (root:pricechecker, no write bit), closed to everyone else
+# (including the build user). next start writes only .next/cache (image optimizer).
+rm -rf -- "$TMP_REL/.next/cache"
+# Releases before 1.3.0 write the logo into public/: link that to shared/.
+mkdir -p -- "$TMP_REL/public"
+rm -rf -- "$TMP_REL/public/kiosk-screensaver.png"
+ln -sfn -- "$SHARED/public/kiosk-screensaver.png" "$TMP_REL/public/kiosk-screensaver.png"
+printf '%s\n' "$SHA" >"$TMP_REL/.release-commit"
+chown_root -R "root:$APP_GROUP" "$TMP_REL" || build_fail perms "could not chown $TMP_REL"
+chmod -R u+rwX,g+rX,g-w,o-rwx -- "$TMP_REL" || build_fail perms "could not chmod $TMP_REL"
+install -d -m 750 -- "$TMP_REL/.next/cache"
+chown_root "$APP_USER:$APP_GROUP" "$TMP_REL/.next/cache"
+mv -T -- "$TMP_REL" "$RELEASES/$TO" || build_fail rename "could not rename $TMP_REL"
 log "built $RELEASES/$TO"
 
 # --- Switch --------------------------------------------------------------------------
-set_flag "$FROM -> $TO"
-IN_SWITCH=1
 PRE_COPY="$PRE_DIR/price-checker-$STAMP-$FROM-to-$TO.db"
+update_switch
 
-abort_before_switch() { # nothing switched yet: start the old release again
-  log "ERROR: $1"
-  as_app rm -f -- "$PRE_COPY" "$PRE_COPY-wal" "$PRE_COPY-shm" || true
-  svc start "$SERVICE" || true
-  local note="restarted on ${FROM}"
-  wait_healthy "$VERIFY_TIMEOUT" "" || note="restarted on ${FROM} but NOT healthy: ${VERIFY_REASON}"
-  IN_SWITCH=0
-  clear_flag
-  send "[${ALERT_NAME}] Update to ${TO} aborted: $1 (${note}). Log: $(log_tail 8)" \
-    "Price checker update aborted" "warning" "high"
-  exit 1
-}
-
-log "stopping $SERVICE"
-stop_service || abort_before_switch "could not stop $SERVICE"
-touch_flag
-# The app is stopped, so this copy is exactly the database the old release left.
-sq="'"
-copy_sql="'${PRE_COPY//$sq/$sq$sq}'"
-log "copying the database to $PRE_COPY"
-as_app sqlite3 -cmd ".timeout 30000" "$DB" "VACUUM INTO $copy_sql" ||
-  abort_before_switch "pre-update database copy (VACUUM INTO) failed"
-as_app sqlite3 "$PRE_COPY" "PRAGMA journal_mode=DELETE;" >/dev/null ||
-  abort_before_switch "could not set the journal mode of the pre-update copy"
-check="$(as_app sqlite3 "$PRE_COPY" "PRAGMA quick_check;" 2>&1)" || check="quick_check failed to run: $check"
-[[ "$check" == "ok" ]] || abort_before_switch "quick_check on the pre-update copy: $(printf '%s' "$check" | head -n 3)"
-touch_flag
-
-log "switching current: $FROM -> $TO"
-point_link "$CURRENT_LINK" "$TO" || abort_before_switch "could not repoint $CURRENT_LINK"
-log "starting $SERVICE on $TO (migrations run on first start)"
-start_ok=1
-svc start "$SERVICE" || start_ok=0
-
-if ((start_ok)) && wait_healthy "$VERIFY_TIMEOUT" "${TO#v}"; then
-  point_link "$PREVIOUS_LINK" "$FROM" || log "WARNING: could not repoint $PREVIOUS_LINK"
-  PREVIOUS_TAG="$FROM"
-  CURRENT_TAG="$TO"
-  failed_tag_remove "$TO"
-  IN_SWITCH=0
-  clear_flag
-  log "updated $FROM -> $TO"
-  send "[${ALERT_NAME}] Updated ${FROM} → ${TO}" "Price checker updated" "arrow_up" "default"
-  rm -f -- "$NOTIFIED_FILE"
-  update_ok=1
-else
-  update_ok=0
-  ((start_ok)) || VERIFY_REASON="systemctl start $SERVICE failed"
-  FAIL_REASON="$VERIFY_REASON"
-  log "ERROR: $TO failed verification: $FAIL_REASON"
-  JOURNAL_TAIL="$(service_journal_tail)"
-  [[ -n "$JOURNAL_TAIL" ]] && log "service log: $JOURNAL_TAIL"
-  failed_tag_add "$TO"
-
-  # --- Roll back -----------------------------------------------------------------------
-  rollback_fail() {
-    log "ERROR: rollback failed: $1"
-    IN_SWITCH=0
-    clear_flag # let health-alert.sh report the outage from now on
-    send "[${ALERT_NAME}] URGENT: update to ${TO} failed (${FAIL_REASON}) and the rollback to ${FROM} failed: $1. Needs a human. Log: $(log_tail 10)" \
-      "Price checker rollback FAILED" "rotating_light" "urgent"
-    exit 2
-  }
-  log "rolling back to $FROM"
-  touch_flag
-  stop_service || rollback_fail "could not stop $SERVICE"
-  point_link "$CURRENT_LINK" "$FROM" || rollback_fail "could not repoint $CURRENT_LINK to $FROM"
-  # Move the failed version's database files aside (never deleted), then restore the copy.
-  ASIDE="$DATA_DIR/failed-update-$STAMP-$TO"
-  as_app mkdir -m 700 -- "$ASIDE" || rollback_fail "could not create $ASIDE (app left stopped)"
-  for f in "$DB" "$DB-wal" "$DB-shm"; do
-    if as_app test -e "$f" || as_app test -L "$f"; then
-      as_app mv -- "$f" "$ASIDE/" || rollback_fail "could not move $f aside (app left stopped)"
-    fi
-  done
-  for f in "$DB" "$DB-wal" "$DB-shm"; do
-    if as_app test -e "$f" || as_app test -L "$f"; then rollback_fail "$f is still there (app left stopped)"; fi
-  done
-  log "moved the failed database files to $ASIDE"
-  as_app cp -- "$PRE_COPY" "$DB" || rollback_fail "could not restore $PRE_COPY (app left stopped)"
-  as_app chmod 600 -- "$DB" || true
-  log "restored the database from $PRE_COPY"
-  svc start "$SERVICE" || rollback_fail "systemctl start $SERVICE failed on $FROM"
-  wait_healthy "$VERIFY_TIMEOUT" "${FROM#v}" || rollback_fail "$FROM is not healthy either: $VERIFY_REASON"
-  IN_SWITCH=0
-  clear_flag
-  log "rolled back to $FROM"
-  send "[${ALERT_NAME}] Update to ${TO} failed health check, rolled back to ${FROM}: ${FAIL_REASON}. ${TO} is skipped until a newer tag or --retry-failed. Failed database files: ${ASIDE}. Log: $(log_tail 10)" \
-    "Price checker update rolled back" "warning" "high"
-fi
-
-# --- Clean up ------------------------------------------------------------------------
-prune_releases() {
-  local -a tags=() keep=()
-  local d t n
-  for d in "$RELEASES"/*/; do
-    t="$(basename -- "$d")"
-    [[ "$t" =~ $TAG_RE ]] && tags+=("$t")
-  done
-  ((${#tags[@]})) || return 0
-  [[ -n "$CURRENT_TAG" ]] && keep+=("$CURRENT_TAG")
-  [[ -n "$PREVIOUS_TAG" && "$PREVIOUS_TAG" != "$CURRENT_TAG" ]] && keep+=("$PREVIOUS_TAG")
-  while IFS= read -r t; do # newest first
-    ((${#keep[@]} < KEEP_RELEASES)) || break
-    [[ " ${keep[*]} " == *" $t "* ]] || keep+=("$t")
-  done < <(printf '%s\n' "${tags[@]}" | sort -rV)
-  for t in "${tags[@]}"; do
-    [[ " ${keep[*]} " == *" $t "* ]] && continue
-    [[ "$t" == "$CURRENT_TAG" || "$t" == "$PREVIOUS_TAG" ]] && continue # belt and braces
-    log "pruning release $t"
-    rm -rf -- "${RELEASES:?}/$t"
-  done
-  n="${#keep[@]}"
-  log "releases kept ($n): ${keep[*]}"
-}
-prune_db_copies() {
-  local -a files=()
-  local f i excess
-  while IFS= read -r f; do files+=("$f"); done < <(as_app find "$PRE_DIR" -maxdepth 1 -type f -name 'price-checker-*.db' | sort)
-  excess=$((${#files[@]} - KEEP_DB_BACKUPS))
-  for ((i = 0; i < excess; i++)); do
-    log "pruning pre-update copy ${files[$i]}"
-    as_app rm -f -- "${files[$i]}"
-  done
-}
-install_ops_scripts() { # root-owned copies from the deployed tag (read from the root-owned mirror)
-  [[ -d "$OPS_BIN" ]] || return 0
-  local f dest tmp
-  mkdir -p -- "$OPS_BIN/lib"
-  for f in auto-update.sh health-alert.sh backup-db.sh lib/notify.sh; do
-    dest="$OPS_BIN/$f"
-    tmp="$dest.new-$$"
-    if ! git --git-dir="$MIRROR" show "refs/tags/$TO:scripts/$f" >"$tmp" 2>/dev/null || ! bash -n "$tmp"; then
-      rm -f -- "$tmp"
-      log "WARNING: could not install scripts/$f from $TO into $OPS_BIN; keeping the old copy"
-      continue
-    fi
-    if cmp -s -- "$tmp" "$dest"; then
-      rm -f -- "$tmp"
-      continue
-    fi
-    chmod 755 -- "$tmp"
-    mv -f -- "$tmp" "$dest"
-    log "installed scripts/$f from $TO into $OPS_BIN"
-  done
-}
-
-prune_releases || log "WARNING: pruning releases failed"
-prune_db_copies || log "WARNING: pruning pre-update copies failed"
-find "$STATE_DIR/logs" -maxdepth 1 -type f -name 'run-*.log' | sort | head -n -30 | xargs -r rm -f --
-if [[ "$update_ok" == 1 ]]; then
-  install_ops_scripts || log "WARNING: installing ops scripts failed"
+housekeeping
+if [[ "$UPDATE_RESULT" == ok ]]; then
+  install_ops_scripts "$SHA" || log "WARNING: installing ops scripts failed"
   exit 0
 fi
 exit 1
