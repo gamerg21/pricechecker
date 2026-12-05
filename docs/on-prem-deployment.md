@@ -325,7 +325,7 @@ DATA=/opt/pricechecker/data
 
    The app switches the restored file back to WAL mode on open and runs any pending migrations.
 
-5. Catch up on changes since the backup: re-run the Celigo flow for the gap (or a full export), or import a full NetSuite CSV on `/admin/upload`. Then run the NetSuite compare on `/admin/data-quality/compare` to confirm nothing is missing. Once you're satisfied, remove the work copy and the rollback directory: `rm -rf -- "$WORK" "$ROLLBACK"`.
+5. Catch up on changes since the backup: re-run the Celigo flow for the gap (or a full export), or import a full NetSuite CSV on `/admin/upload` (9 MB upload limit; a full catalog export of about 41k items measured about 5.4 MB). Then run the NetSuite compare on `/admin/data-quality/compare` to confirm nothing is missing. Once you're satisfied, remove the work copy and the rollback directory: `rm -rf -- "$WORK" "$ROLLBACK"`.
 
 #### Undo an aborted step 3
 
