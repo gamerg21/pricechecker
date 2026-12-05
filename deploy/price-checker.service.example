@@ -6,6 +6,7 @@
 #   /opt/pricechecker/shared/.env                 settings (SYNC_API_KEY, AUTH_SECRET, ...)
 #   /opt/pricechecker/shared/data/                SQLite database
 #   /opt/pricechecker/shared/public/              uploaded kiosk logo
+#   /opt/pricechecker/shared/state/               switch journal and sync-pause flag (root)
 #
 # Converting an existing single-checkout install: scripts/migrate-to-release-layout.sh
 # does it and writes a drop-in (price-checker.service.d/10-release-layout.conf) with
@@ -29,6 +30,9 @@ Environment=NODE_ENV=production
 # State lives outside the releases. A value in .env overrides these (EnvironmentFile wins).
 Environment=SQLITE_PATH=/opt/pricechecker/shared/data/price-checker.db
 Environment=KIOSK_LOGO_PATH=/opt/pricechecker/shared/public/kiosk-screensaver.png
+# While this file exists (scripts/auto-update.sh creates it during a release switch) and is
+# under 30 minutes old, POST /api/sync/products answers 503 + Retry-After and writes nothing.
+Environment=SYNC_PAUSE_FILE=/opt/pricechecker/shared/state/sync-paused
 EnvironmentFile=-/opt/pricechecker/shared/.env
 ExecStart=/usr/bin/npm run start --prefix /opt/pricechecker/current
 Restart=on-failure
