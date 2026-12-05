@@ -14,17 +14,24 @@
 #   3. builds the first release from the commit the checkout is on, as the build user,
 #      in a staging directory next to it, while the app keeps running (throwaway
 #      SQLITE_PATH, per-build npm cache, timeout). The build user cannot read the live
-#      checkout (its "other" permissions are removed) or the new shared/.
+#      checkout (its "other" permissions are removed) or the new shared/. Before root
+#      touches the result: no build-user process may be left, the tree is made
+#      root-owned, and no path root writes to may be a symlink (else it refuses).
 #   4. pauses the backup and health-alert timers and syncs (shared/state/sync-paused),
 #      stops the app, copies the database (with -wal/-shm), .env and the kiosk logo into
 #      shared/, renames the old checkout to /opt/pricechecker.pre-release-<stamp> and the
 #      staging directory to /opt/pricechecker
 #   5. adds systemd drop-ins (…service.d/10-release-layout.conf) that point the app, backup
-#      and health-alert units at the new paths, and starts the app
+#      and health-alert units at the new paths, installs price-checker-auto-update.service
+#      and price-checker-update-resume.service (enabled: finishes an interrupted release
+#      switch at boot) from deploy/ unless they exist, and starts the app
 #   6. checks /api/health (a healthy answer, then VERIFY_PROBES in a row). Any failure from
-#      step 4 on (an error, a failed check, Ctrl-C) runs one undo: drop-ins removed,
-#      daemon-reload, paths renamed back, the old app restarted, timers restored.
+#      step 4 on (an error, a failed check, Ctrl-C, SIGTERM, SIGHUP) runs one undo that
+#      looks at what is on disk: its drop-ins and units removed, daemon-reload, paths
+#      renamed back, the old app restarted and checked, timers restored.
 #   7. restores the timers, un-pauses syncs and prints how to roll back by hand later
+# AUTO_UPDATE=on (in the environment or .env) is refused unless the root config checks
+# tag signatures (AUTO_UPDATE_ALLOWED_SIGNERS) or says AUTO_UPDATE_ALLOW_UNSIGNED=1.
 # Downtime is the database copy plus one app start and the health probes (about a
 # minute). Running it again on a converted install only re-checks it.
 #
@@ -77,6 +84,9 @@ BUILD_PATH="${BUILD_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbi
 DEFAULT_REPO_URL="https://github.com/gamerg21/pricechecker.git"
 FIRST_VERSIONED_TAG="v1.3.0"
 DROPIN_NAME="10-release-layout.conf"
+UPDATE_UNIT="price-checker-auto-update"
+RESUME_UNIT="price-checker-update-resume"
+DEPLOY_DIR="$SCRIPT_DIR/../deploy"
 TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 STAMP="$(date +%Y%m%d-%H%M%S)"
 STAGING="$APP_BASE.release-layout-staging"
@@ -97,10 +107,14 @@ chown_root() { [[ "$NONROOT_TEST" == 1 ]] || chown "$@"; }
 exists() { [[ -e "$1" || -L "$1" ]]; }
 dropin() { echo "$SYSTEMD_DIR/$1.service.d/$DROPIN_NAME"; }
 unit_exists() { systemctl cat "$1.service" >/dev/null 2>&1; }
-# Tests only: fail (or get SIGTERM) at a named point, to exercise the undo.
+# Tests only: fail (or get a signal: MIGRATE_TEST_SIGNAL=TERM|HUP|INT) at a named point,
+# to exercise the undo.
 fail_point() {
   [[ "$NONROOT_TEST" == 1 && "${MIGRATE_TEST_FAIL_AT:-}" == "$1" ]] || return 0
-  if [[ "${MIGRATE_TEST_SIGNAL:-0}" == 1 ]]; then kill -TERM "$$"; fi
+  case "${MIGRATE_TEST_SIGNAL:-0}" in
+    1 | TERM) kill -TERM "$$" ;;
+    HUP | INT) kill "-$MIGRATE_TEST_SIGNAL" "$$" ;;
+  esac
   die "test failure at $1"
 }
 ver_ge() { [[ "$1" == "$2" || "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]; }
@@ -185,7 +199,9 @@ the migration. To keep the newer data, do the commented step before starting the
 
   systemctl disable --now price-checker-auto-update.timer 2>/dev/null || true
   systemctl stop $SERVICE
+  systemctl disable $RESUME_UNIT.service 2>/dev/null || true
   rm -f $(dropin "$SERVICE") $(dropin "$BACKUP_UNIT") $(dropin "$HEALTH_UNIT")
+  # and $SYSTEMD_DIR/$UPDATE_UNIT.service, $SYSTEMD_DIR/$RESUME_UNIT.service if this script installed them
   systemctl daemon-reload
   mv $APP_BASE $APP_BASE.release-layout-\$(date +%Y%m%d-%H%M%S)
   mv $legacy $APP_BASE
@@ -250,12 +266,12 @@ fi
 
 # Repository: only from the root-owned config (or the public default), never from the
 # checkout's origin, which the app user controls.
-AUTO_UPDATE_REPO_URL=""
+AUTO_UPDATE_REPO_URL="" AUTO_UPDATE_ALLOWED_SIGNERS="" AUTO_UPDATE_VERIFY_SIGNATURES="" AUTO_UPDATE_ALLOW_UNSIGNED=""
 if exists "$CONF_FILE"; then
   [[ -f "$CONF_FILE" && ! -L "$CONF_FILE" && "$(stat -c %u -- "$CONF_FILE")" == "$(id -u)" ]] ||
     die "$CONF_FILE must be a regular file owned by root"
   (((8#$(stat -c %a -- "$CONF_FILE") & 8#022) == 0)) || die "$CONF_FILE must not be writable by group or others"
-  parse_kv "$CONF_FILE" AUTO_UPDATE_REPO_URL
+  parse_kv "$CONF_FILE" AUTO_UPDATE_REPO_URL AUTO_UPDATE_ALLOWED_SIGNERS AUTO_UPDATE_VERIFY_SIGNATURES AUTO_UPDATE_ALLOW_UNSIGNED
   NEED_CONF=0
 else
   NEED_CONF=1
@@ -264,6 +280,9 @@ REPO_URL="${AUTO_UPDATE_REPO_URL:-$DEFAULT_REPO_URL}"
 [[ -n "$REPO_URL" && ! "$REPO_URL" =~ [[:space:]] ]] || die "AUTO_UPDATE_REPO_URL in $CONF_FILE is invalid"
 
 unit_exists "$SERVICE" || die "systemd unit $SERVICE.service not found"
+for u in "$UPDATE_UNIT" "$RESUME_UNIT"; do
+  [[ -f "$DEPLOY_DIR/$u.service.example" ]] || die "$DEPLOY_DIR/$u.service.example not found: run this script from a checkout of the release that ships it"
+done
 wd="$(systemctl show -p WorkingDirectory --value "$SERVICE")"
 [[ "$wd" == "$APP_BASE" ]] || die "$SERVICE runs in '$wd', expected $APP_BASE"
 for u in "$SERVICE" "$BACKUP_UNIT" "$HEALTH_UNIT"; do
@@ -299,6 +318,18 @@ ENV_SRC="$APP_BASE/.env"
 [[ -f "$ENV_SRC" ]] || die "$ENV_SRC not found"
 if grep -Eq '^[[:space:]]*(export[[:space:]]+)?(SQLITE_PATH|KIOSK_LOGO_PATH)=' "$ENV_SRC"; then
   die "$ENV_SRC sets SQLITE_PATH or KIOSK_LOGO_PATH; the new layout sets both in the unit. Remove those lines (the database must be at $APP_BASE/data/price-checker.db) and run again"
+fi
+# Automatic updates deploy what a tag points at, as root: AUTO_UPDATE=on needs tag
+# signature checks (same rule as scripts/auto-update.sh, which refuses and alerts).
+AUTO_UPDATE_EFF="${AUTO_UPDATE:-}"
+if [[ -z "$AUTO_UPDATE_EFF" ]]; then
+  AUTO_UPDATE=""
+  parse_kv "$ENV_SRC" AUTO_UPDATE
+  AUTO_UPDATE_EFF="$AUTO_UPDATE"
+fi
+if [[ "$AUTO_UPDATE_EFF" == on && "$AUTO_UPDATE_ALLOW_UNSIGNED" != 1 ]] &&
+  [[ -z "$AUTO_UPDATE_ALLOWED_SIGNERS" || "$AUTO_UPDATE_VERIFY_SIGNATURES" == 0 ]]; then
+  die "AUTO_UPDATE=on but $CONF_FILE does not check tag signatures (AUTO_UPDATE_ALLOWED_SIGNERS); the updater would refuse to run. Set up tag signatures (docs: Tag signatures), set AUTO_UPDATE_ALLOW_UNSIGNED=1 there, or set AUTO_UPDATE=off in $ENV_SRC for now"
 fi
 DB_SRC="$APP_BASE/data/price-checker.db"
 [[ -f "$DB_SRC" ]] || die "database not found at $DB_SRC"
@@ -345,7 +376,8 @@ log "plan:"
 log "  build $STAGING/releases/$TAG from $REPO_URL as $BUILD_USER (app keeps running)"
 log "  pause ${TIMERS[*]:-no timers} and syncs; stop $SERVICE; copy data/price-checker.db*, .env$([[ -f "$LOGO_SRC" ]] && echo ' and public/kiosk-screensaver.png') into shared/"
 log "  rename $APP_BASE -> $LEGACY (kept), $STAGING -> $APP_BASE"
-log "  add drop-ins for: $SERVICE ${EXTRA_UNITS[*]-}; start $SERVICE and check health (undo automatically if anything fails)"
+log "  add drop-ins for: $SERVICE ${EXTRA_UNITS[*]-}; install $UPDATE_UNIT.service and $RESUME_UNIT.service (enabled) unless present"
+log "  start $SERVICE and check health (undo automatically if anything fails)"
 if [[ "$DRY_RUN" == 1 ]]; then
   log "DRY RUN: nothing changed"
   exit 0
@@ -353,62 +385,86 @@ fi
 
 # --- Undo (one path for every failure once the timers are paused) -------------------------
 # PHASE: none -> quiesced -> stopped -> moved-old -> moved-new -> dropins -> started -> done
+# The undo decides from what is on disk, not from PHASE: a signal can land between a
+# rename and the PHASE update.
 PHASE=none
 COMMITTED=0
-WRITTEN_DROPINS=()
 LEGACY_MODE="$(stat -c %a -- "$APP_BASE")"
 SYNC_FLAG=""
 BUILD_WORK=""
+BUILD_OUT=""
+UNIT_MARK="Written by scripts/migrate-to-release-layout.sh on $STAMP"
 restart_timers() {
   local t
   for t in ${TIMERS[@]+"${TIMERS[@]}"}; do systemctl start "$t" || log "WARNING: could not restart $t"; done
 }
 # shellcheck disable=SC2317 # called from the EXIT trap
+our_unit_files() { # drop-ins and units this run wrote (they carry its stamp)
+  local f
+  for f in "$(dropin "$SERVICE")" "$(dropin "$BACKUP_UNIT")" "$(dropin "$HEALTH_UNIT")" \
+    "$SYSTEMD_DIR/$UPDATE_UNIT.service" "$SYSTEMD_DIR/$RESUME_UNIT.service"; do
+    if [[ -f "$f" ]] && grep -qF -- "$UNIT_MARK" "$f"; then printf '%s\n' "$f"; fi
+  done
+}
+# shellcheck disable=SC2317 # called from the EXIT trap
 undo() {
   set +e
+  trap '' INT TERM HUP # one undo, not interrupted by a second Ctrl-C
   log "ERROR: undoing the migration (failed in phase $PHASE)"
-  local rank=0
-  case "$PHASE" in
-    quiesced) rank=1 ;; stopped) rank=2 ;; moved-old) rank=3 ;; moved-new) rank=4 ;; dropins | started) rank=5 ;;
-  esac
-  if ((rank >= 2)); then systemctl stop "$SERVICE"; fi
-  if ((${#WRITTEN_DROPINS[@]})); then
-    rm -f -- "${WRITTEN_DROPINS[@]}"
+  local -a ours=()
+  local f ok=1
+  mapfile -t ours < <(our_unit_files)
+  if ((${#ours[@]})) || exists "$LEGACY"; then systemctl stop "$SERVICE"; fi
+  if ((${#ours[@]})); then
+    for f in "${ours[@]}"; do [[ "$f" == "$SYSTEMD_DIR/$RESUME_UNIT.service" ]] && systemctl disable "$RESUME_UNIT.service"; done
+    rm -f -- "${ours[@]}"
     systemctl daemon-reload
+    log "removed ${ours[*]}"
   fi
-  if ((rank >= 4)); then
-    mv -T -- "$APP_BASE" "$FAILED" && log "the new layout is kept in $FAILED"
-  fi
-  if ((rank >= 3)); then
+  if exists "$LEGACY"; then
+    # Renamed aside: whatever is at APP_BASE now is the new layout.
+    if exists "$APP_BASE"; then
+      mv -T -- "$APP_BASE" "$FAILED" && log "the new layout is kept in $FAILED"
+    fi
     mv -T -- "$LEGACY" "$APP_BASE" || log "URGENT: could not rename $LEGACY back to $APP_BASE; do it by hand"
   fi
   chmod "$LEGACY_MODE" -- "$APP_BASE"
   rm -f -- "$STAGING/shared/state/sync-paused" "$FAILED/shared/state/sync-paused"
-  local ok=1
-  if ((rank >= 2)); then
-    systemctl start "$SERVICE"
-    wait_healthy "" || ok=0
+  systemctl is-active --quiet "$SERVICE" || systemctl start "$SERVICE"
+  # Done only when the old checkout is back where it was, the unit runs it, and it is healthy.
+  if [[ ! -d "$APP_BASE/.git" || -e "$APP_BASE/current" || -e "$APP_BASE/releases" ]]; then
+    log "URGENT: $APP_BASE is not the old checkout"
+    ok=0
+  elif [[ "$(systemctl show -p WorkingDirectory --value "$SERVICE")" != "$APP_BASE" ]]; then
+    log "URGENT: $SERVICE does not run from $APP_BASE"
+    ok=0
+  elif ! wait_healthy "$TAG"; then
+    ok=0
   fi
   restart_timers
   rm -f -- "$MAINTENANCE_FLAG"
   if ((ok)); then
-    log "undone: the old checkout runs again from $APP_BASE${PHASE:+ (failed phase: $PHASE)}; check: journalctl -u $SERVICE"
+    log "undone: the old checkout runs again from $APP_BASE (failed phase: $PHASE); check: journalctl -u $SERVICE"
   else
-    log "URGENT: undone, but the old app is not healthy either; check: systemctl status $SERVICE; journalctl -u $SERVICE"
+    log "URGENT: undo finished, but the old app is not back and healthy; check: systemctl status $SERVICE; journalctl -u $SERVICE"
   fi
+  UNDO_OK=$ok
 }
 # shellcheck disable=SC2317 # called from the EXIT trap
 on_exit() {
   local rc=$?
   [[ -n "$BUILD_WORK" ]] && rm -rf -- "$BUILD_WORK"
+  [[ -n "$BUILD_OUT" ]] && rm -f -- "$BUILD_OUT"
   ((COMMITTED)) && return
   if [[ "$PHASE" == none ]]; then
     # Nothing stopped yet; only the checkout's permissions may have been narrowed.
     chmod "$LEGACY_MODE" -- "$APP_BASE" 2>/dev/null || true
     return
   fi
+  UNDO_OK=0
   undo
   ((rc != 0)) || rc=1
+  ((UNDO_OK)) || rc=2
   exit "$rc"
 }
 trap on_exit EXIT
@@ -426,9 +482,10 @@ if ((NEED_CONF)); then
   install -d -m 755 -- "$(dirname -- "$CONF_FILE")"
   printf '%s\n' "# scripts/auto-update.sh settings only root may change. Parsed, never executed." \
     "AUTO_UPDATE_REPO_URL=$REPO_URL" \
-    "# Deploy only tags signed with a key in the allowed-signers file (see docs/on-prem-deployment.md):" \
-    "# AUTO_UPDATE_VERIFY_SIGNATURES=1" \
-    "# AUTO_UPDATE_ALLOWED_SIGNERS=/etc/price-checker/allowed_signers" >"$CONF_FILE.tmp"
+    "# Deploy only tags signed with a key in this allowed-signers file (see docs/on-prem-deployment.md," \
+    "# Tag signatures). Required for AUTO_UPDATE=on unless AUTO_UPDATE_ALLOW_UNSIGNED=1 below." \
+    "# AUTO_UPDATE_ALLOWED_SIGNERS=/etc/price-checker/allowed_signers" \
+    "# AUTO_UPDATE_ALLOW_UNSIGNED=1" >"$CONF_FILE.tmp"
   chmod 600 -- "$CONF_FILE.tmp"
   mv -f -- "$CONF_FILE.tmp" "$CONF_FILE"
   log "wrote $CONF_FILE"
@@ -460,32 +517,74 @@ git --git-dir="$STAGING/repo.git" merge-base --is-ancestor "$HEAD_COMMIT" refs/h
 
 REL_TMP="$STAGING/releases/$TAG.tmp"
 BUILD_WORK="$STAGING/releases/.build-$TAG"
+# Processes of the build user: none may outlive the build, since root works on what it
+# left (the non-root test mode builds as the invoking user and skips this).
+build_user_procs() { [[ "$NONROOT_TEST" != 1 ]] && pgrep -u "$BUILD_USER" >/dev/null 2>&1; }
+stop_build_user() { # SIGKILL every process of the build user; 1 when one survives
+  for _ in $(seq 1 50); do
+    build_user_procs || return 0
+    pkill -KILL -u "$BUILD_USER" 2>/dev/null || true
+    sleep 0.2
+  done
+  ! build_user_procs
+}
+stop_build_user || die "processes of $BUILD_USER survive SIGKILL"
 log "building $TAG ($HEAD_COMMIT) as $BUILD_USER while the app keeps running"
 install -d -o "$BUILD_USER" -g "$BUILD_GROUP" -m 700 -- "$REL_TMP" "$BUILD_WORK" "$BUILD_WORK/home" "$BUILD_WORK/db"
 git --git-dir="$STAGING/repo.git" archive --format=tar "$HEAD_COMMIT" | runuser -u "$BUILD_USER" -- tar -x -C "$REL_TMP" -f - ||
   die "could not unpack $TAG"
+BUILD_OUT="$(mktemp)"
 set +e
 # shellcheck disable=SC2016 # $1 is expanded by the inner sh
 timeout --kill-after=60 "$BUILD_TIMEOUT" \
   runuser -u "$BUILD_USER" -- env -i HOME="$BUILD_WORK/home" PATH="$BUILD_PATH" LANG=C.UTF-8 \
   NEXT_TELEMETRY_DISABLED=1 npm_config_cache="$BUILD_WORK/home/.npm" npm_config_update_notifier=false \
   SQLITE_PATH="$BUILD_WORK/db/build.db" \
-  sh -c 'cd "$1" && npm ci --no-audit --no-fund && npm run build' build "$REL_TMP" 2>&1 | sed 's/^/migrate: build: /'
-build_rc="${PIPESTATUS[0]}"
+  sh -c 'cd "$1" && npm ci --no-audit --no-fund && npm run build' build "$REL_TMP" >"$BUILD_OUT" 2>&1 </dev/null
+build_rc=$?
 set -e
+# A file, not a pipe: a process left behind holding the pipe would keep this run waiting.
+head -c 1048576 -- "$BUILD_OUT" | sed 's/^/migrate: build: /'
+rm -f -- "$BUILD_OUT"
+BUILD_OUT=""
+# Before root touches anything the build user made (as in scripts/auto-update.sh): no
+# build-user process left (one still running 5 s after the build is refused), the tree
+# closed and root-owned without following links, no symlink where root writes.
+for _ in $(seq 1 25); do
+  build_user_procs || break
+  sleep 0.2
+done
+if build_user_procs; then
+  stop_build_user || true
+  die "processes of $BUILD_USER were still running after the build (killed); the build is not used and the live app was not touched"
+fi
+chown_root -h root:root "$REL_TMP" "$BUILD_WORK"
+chmod 700 -- "$REL_TMP" "$BUILD_WORK"
+stop_build_user || die "processes of $BUILD_USER survive SIGKILL"
 rm -rf -- "$BUILD_WORK"
 BUILD_WORK=""
 ((build_rc == 0)) || die "the build failed (exit $build_rc); the live app was not touched ($STAGING is left for inspection)"
+chown_root -hR "root:$APP_GROUP" "$REL_TMP"
+chmod -R u+rwX,g+rX,g-w,o-rwx -- "$REL_TMP"
+real_or_absent() { # PATH d|f: not a symlink; absent, or a directory (d) / regular file (f)
+  [[ ! -L "$1" ]] || return 1
+  [[ ! -e "$1" ]] || [[ "$2" == d && -d "$1" ]] || [[ "$2" == f && -f "$1" ]]
+}
+planted=()
+for p in .next:d .next/cache:d .next/BUILD_ID:f public:d public/kiosk-screensaver.png:f .release-commit:f package.json:f; do
+  real_or_absent "$REL_TMP/${p%:*}" "${p##*:}" || planted+=("${p%:*}")
+done
+((${#planted[@]} == 0)) || die "the build left a symlink or the wrong kind of file at ${planted[*]} (paths root writes to); the live app was not touched"
 [[ -f "$REL_TMP/.next/BUILD_ID" ]] || die "the build produced no .next/BUILD_ID"
 # Read-only for the app except .next/cache (next start's image cache).
-rm -rf -- "$REL_TMP/.next/cache" "$REL_TMP/public/kiosk-screensaver.png"
-mkdir -p -- "$REL_TMP/public"
+rm -rf -- "$REL_TMP/.next/cache"
+install -d -m 750 -- "$REL_TMP/.next/cache" "$REL_TMP/public"
 # Releases before 1.3.0 write the logo into public/: link that to shared/ (final path).
-ln -sfn -- "$APP_BASE/shared/public/kiosk-screensaver.png" "$REL_TMP/public/kiosk-screensaver.png"
+rm -f -- "$REL_TMP/public/kiosk-screensaver.png" "$REL_TMP/.release-commit"
+ln -s -- "$APP_BASE/shared/public/kiosk-screensaver.png" "$REL_TMP/public/kiosk-screensaver.png"
 printf '%s\n' "$HEAD_COMMIT" >"$REL_TMP/.release-commit"
-chown_root -R "root:$APP_GROUP" "$REL_TMP"
-chmod -R u+rwX,g+rX,g-w,o-rwx -- "$REL_TMP"
-install -d -m 750 -- "$REL_TMP/.next/cache"
+chmod 640 -- "$REL_TMP/.release-commit"
+chown_root -h "root:$APP_GROUP" "$REL_TMP/public" "$REL_TMP/public/kiosk-screensaver.png" "$REL_TMP/.release-commit"
 chown_root "$APP_USER:$APP_GROUP" "$REL_TMP/.next/cache"
 mv -T -- "$REL_TMP" "$STAGING/releases/$TAG"
 ln -s -- "releases/$TAG" "$STAGING/current"
@@ -498,6 +597,12 @@ done
 if [[ -d "$APP_BASE/.ssh" ]]; then
   cp -a -- "$APP_BASE/.ssh" "$STAGING/.ssh" # keys for BACKUP_REMOTE; $APP_USER's home stays $APP_BASE
 fi
+# Root's from the top; -h: `current` is a link, and a chown through it would make the
+# release root:root and unreadable for the app.
+chown_root -R root:root "$STAGING/bin" "$STAGING/repo.git"
+chown_root -h root:root "$STAGING" "$STAGING/releases" "$STAGING/shared/deploy.lock" "$STAGING/current"
+{ as_app test -r "$STAGING/current/package.json" && as_app test -r "$STAGING/current/.next/BUILD_ID"; } ||
+  die "$APP_USER cannot read the release through $STAGING/current; check the ownership of $STAGING/releases/$TAG (the live app was not touched)"
 
 # --- Switch -----------------------------------------------------------------------------
 PHASE=quiesced
@@ -536,21 +641,20 @@ if [[ -f "$LOGO_SRC" ]]; then
 fi
 
 fail_point copied
-chown_root -R root:root "$STAGING/bin" "$STAGING/repo.git"
-chown_root root:root "$STAGING" "$STAGING/releases" "$STAGING/shared/deploy.lock" "$STAGING/current"
 rm -f -- "$STAGING/$STAGING_MARKER"
 log "renaming $APP_BASE -> $LEGACY and $STAGING -> $APP_BASE"
 mv -T -- "$APP_BASE" "$LEGACY" || die "could not rename $APP_BASE"
+fail_point renamed-old
 PHASE=moved-old
 fail_point moved-old
 mv -T -- "$STAGING" "$APP_BASE" || die "could not move $STAGING into place"
+fail_point renamed-new
 PHASE=moved-new
 SYNC_FLAG="$APP_BASE/shared/state/sync-paused"
 fail_point moved-new
 
 write_dropin() { # unit, content
   install -d -m 755 -- "$SYSTEMD_DIR/$1.service.d"
-  WRITTEN_DROPINS+=("$(dropin "$1")")
   printf '%s\n' "# Written by scripts/migrate-to-release-layout.sh on $STAMP: run from the release" \
     "# layout. Delete this file and run 'systemctl daemon-reload' to undo." "$2" >"$(dropin "$1")"
   chmod 644 -- "$(dropin "$1")"
@@ -586,7 +690,27 @@ ExecStart=
 ExecStart=$APP_BASE/bin/health-alert.sh"
   fi
 done
+# The updater's unit and the boot-time resume unit, unless the admin has their own.
+INSTALLED_RESUME=0
+install_unit() { # NAME (without .service)
+  local dest="$SYSTEMD_DIR/$1.service"
+  if exists "$dest"; then
+    log "$dest exists; left as it is"
+    return 0
+  fi
+  if ! {
+    echo "# $UNIT_MARK from deploy/$1.service.example."
+    sed -e "s|/opt/pricechecker|$APP_BASE|g" -e "s|price-checker\.service|$SERVICE.service|g" "$DEPLOY_DIR/$1.service.example"
+  } >"$dest.tmp-$$" || ! chmod 644 -- "$dest.tmp-$$" || ! mv -f -- "$dest.tmp-$$" "$dest"; then
+    die "could not write $dest"
+  fi
+  log "installed $dest"
+  [[ "$1" != "$RESUME_UNIT" ]] || INSTALLED_RESUME=1
+}
+install_unit "$UPDATE_UNIT"
+install_unit "$RESUME_UNIT"
 systemctl daemon-reload
+if ((INSTALLED_RESUME)); then systemctl enable "$RESUME_UNIT.service" || die "systemctl enable $RESUME_UNIT failed"; fi
 fail_point dropins
 
 log "starting $SERVICE on $TAG"
@@ -604,8 +728,10 @@ log "done: $SERVICE runs $APP_BASE/current -> releases/$TAG; the old checkout is
 print_rollback_recipe "$LEGACY"
 cat <<EOF
 
-Next (see "Automatic updates and release layout" in docs/on-prem-deployment.md): run the
-first update attended (sudo AUTO_UPDATE=on $APP_BASE/bin/auto-update.sh), then set
-AUTO_UPDATE=on in $APP_BASE/shared/.env and enable the timer. Remove $LEGACY once you are happy.
+Next (see "Automatic updates and release layout" in docs/on-prem-deployment.md): set up
+tag signatures in $CONF_FILE (AUTO_UPDATE_ALLOWED_SIGNERS; required for AUTO_UPDATE=on),
+run the first update attended (sudo AUTO_UPDATE=on $APP_BASE/bin/auto-update.sh), then set
+AUTO_UPDATE=on in $APP_BASE/shared/.env and enable the timer. $RESUME_UNIT.service is
+enabled: it finishes an interrupted release switch at boot. Remove $LEGACY once you are happy.
 EOF
 exit 0
