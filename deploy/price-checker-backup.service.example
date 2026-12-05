@@ -2,8 +2,11 @@
 # Install as /etc/systemd/system/price-checker-backup.service together with
 # price-checker-backup.timer.example (as .timer). Adjust User and paths.
 # Requires the sqlite3 CLI: sudo apt install sqlite3 (and rsync for BACKUP_REMOTE).
+# Paths are for the release-directory layout (1.3.0+); the script runs from the
+# root-owned copy in /opt/pricechecker/bin. It waits on the deploy lock, so it never
+# overlaps an update by scripts/auto-update.sh.
 #
-# Optional settings in /opt/pricechecker/.env: BACKUP_DIR, BACKUP_KEEP (default 14),
+# Optional settings in /opt/pricechecker/shared/.env: BACKUP_DIR, BACKUP_KEEP (default 14),
 # BACKUP_REMOTE (rsync destination such as backup@nas:/srv/backups/price-checker).
 #
 # sudo systemctl daemon-reload
@@ -18,15 +21,19 @@ Type=oneshot
 User=pricechecker
 Group=pricechecker
 WorkingDirectory=/opt/pricechecker
-# Default destination; a BACKUP_DIR in .env overrides it (EnvironmentFile wins).
+# Defaults; a value in .env overrides them (EnvironmentFile wins).
 Environment=BACKUP_DIR=/var/lib/price-checker-backups
-EnvironmentFile=-/opt/pricechecker/.env
+Environment=SQLITE_PATH=/opt/pricechecker/shared/data/price-checker.db
+Environment=KIOSK_LOGO_PATH=/opt/pricechecker/shared/public/kiosk-screensaver.png
+EnvironmentFile=-/opt/pricechecker/shared/.env
 # Creates /var/lib/price-checker-backups owned by User=.
 StateDirectory=price-checker-backups
 StateDirectoryMode=0700
-ExecStart=/opt/pricechecker/scripts/backup-db.sh
+# Wait up to 45 min for a running update (it holds this lock), then back up.
+ExecStart=/usr/bin/flock -w 2700 /opt/pricechecker/shared/deploy.lock /opt/pricechecker/bin/backup-db.sh
 # A oneshot has no start timeout by default; stop a hung backup (e.g. a stalled rsync).
-TimeoutStartSec=30min
+# Includes the time spent waiting for the lock.
+TimeoutStartSec=75min
 Nice=10
 IOSchedulingClass=idle
 NoNewPrivileges=true

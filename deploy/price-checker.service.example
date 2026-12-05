@@ -1,11 +1,15 @@
-# Example systemd unit — install as /etc/systemd/system/price-checker.service
-# Adjust User, paths, and EnvironmentFile to match your server.
+# Example systemd unit for the release-directory layout (1.3.0+); install as
+# /etc/systemd/system/price-checker.service. Adjust User and paths to your server.
 #
-# Setup:
-#   sudo useradd -r -s /usr/sbin/nologin -d /opt/pricechecker pricechecker
-#   sudo mkdir -p /opt/pricechecker && sudo chown pricechecker:pricechecker /opt/pricechecker
-#   # deploy app (git clone + npm ci + npm run build), place .env with SYNC_API_KEY
-#   sudo -u pricechecker bash -c 'cd /opt/pricechecker && npm ci && npm run build'
+#   /opt/pricechecker/current -> releases/<tag>   the running release (scripts/auto-update.sh
+#                                                switches it; see docs/on-prem-deployment.md)
+#   /opt/pricechecker/shared/.env                 settings (SYNC_API_KEY, AUTH_SECRET, ...)
+#   /opt/pricechecker/shared/data/                SQLite database
+#   /opt/pricechecker/shared/public/              uploaded kiosk logo
+#
+# Converting an existing single-checkout install: scripts/migrate-to-release-layout.sh
+# does it and writes a drop-in (price-checker.service.d/10-release-layout.conf) with
+# the same settings as below instead of replacing your unit.
 #
 # sudo systemctl daemon-reload
 # sudo systemctl enable --now price-checker
@@ -19,10 +23,14 @@ Wants=network-online.target
 Type=simple
 User=pricechecker
 Group=pricechecker
-WorkingDirectory=/opt/pricechecker
+# systemd resolves the link when the service starts, so a switch takes effect on restart.
+WorkingDirectory=/opt/pricechecker/current
 Environment=NODE_ENV=production
-EnvironmentFile=-/opt/pricechecker/.env
-ExecStart=/usr/bin/npm run start --prefix /opt/pricechecker
+# State lives outside the releases. A value in .env overrides these (EnvironmentFile wins).
+Environment=SQLITE_PATH=/opt/pricechecker/shared/data/price-checker.db
+Environment=KIOSK_LOGO_PATH=/opt/pricechecker/shared/public/kiosk-screensaver.png
+EnvironmentFile=-/opt/pricechecker/shared/.env
+ExecStart=/usr/bin/npm run start --prefix /opt/pricechecker/current
 Restart=on-failure
 RestartSec=5
 
