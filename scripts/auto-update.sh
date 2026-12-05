@@ -681,9 +681,16 @@ unit_gate_matches() {
       odd="EnvironmentFile $f cannot be read"
       continue
     fi
-    if grep -Ev '^[[:space:]]*(#|;|$)' -- "$f" | grep -E 'SYNC_PAUSE_(FILE|JOURNAL)' |
-      grep -Eqv '^[[:space:]]*(export[[:space:]]+)?SYNC_PAUSE_(FILE|JOURNAL)='; then
-      odd="a line in $f names SYNC_PAUSE_FILE or SYNC_PAUSE_JOURNAL but is not a plain KEY=VALUE assignment"
+    # Only what both parsers read the same way counts: an unquoted path, no line
+    # continuation anywhere in a file that names the keys (quotes, escapes and "\"
+    # continuations are where systemd's parser and parse_kv could differ).
+    if grep -Eq 'SYNC_PAUSE_(FILE|JOURNAL)' -- "$f"; then
+      if grep -Ev '^[[:space:]]*(#|;|$)' -- "$f" | grep -E 'SYNC_PAUSE_(FILE|JOURNAL)' |
+        grep -Eqv '^[[:space:]]*SYNC_PAUSE_(FILE|JOURNAL)=[A-Za-z0-9_./@:+-]*[[:space:]]*$'; then
+        odd="a line in $f names SYNC_PAUSE_FILE or SYNC_PAUSE_JOURNAL but is not a plain KEY=VALUE assignment (unquoted path)"
+      elif grep -q '\\$' -- "$f"; then
+        odd="$f names SYNC_PAUSE_FILE or SYNC_PAUSE_JOURNAL and continues a line with a trailing backslash"
+      fi
     fi
     while IFS= read -r line; do
       case "$line" in
@@ -756,7 +763,11 @@ restart_watch_ok() { # sets VERIFY_REASON when the app restarted since the start
     return 1
   fi
   if [[ "$v" != "$START_MAINPID $START_NRESTARTS" ]]; then
-    VERIFY_REASON="$SERVICE restarted while it was being verified (MainPID ${START_MAINPID} -> ${v% *}, NRestarts ${START_NRESTARTS} -> ${v#* }): it crashed or was restarted"
+    if [[ "${v% *}" == 0 ]]; then
+      VERIFY_REASON="$SERVICE stopped running while it was being verified (MainPID ${START_MAINPID} -> none, NRestarts ${START_NRESTARTS} -> ${v#* }): it crashed or was stopped"
+    else
+      VERIFY_REASON="$SERVICE restarted while it was being verified (MainPID ${START_MAINPID} -> ${v% *}, NRestarts ${START_NRESTARTS} -> ${v#* }): it crashed or was restarted"
+    fi
     return 1
   fi
 }
