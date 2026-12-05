@@ -13,7 +13,8 @@
 #       data/                          SQLite database (pricechecker 700)
 #       public/                        uploaded kiosk logo (pricechecker)
 #       pre-update/                    database copies taken right before each update
-#       state/switch-in-progress       journal of a release switch (root); see "Crash safety"
+#       state/switch-in-progress       journal of a release switch (root); see "Crash safety".
+#                                      While it exists the app pauses syncs, whatever its age
 #       state/sync-paused              while present (and < 30 min old) the app answers
 #                                      POST /api/sync/products with 503 + Retry-After
 #       deploy.lock                    flock shared with the backup unit
@@ -23,37 +24,49 @@
 # One run:
 #   1. read settings; take the deploy lock (flock), so runs, backups and manual deploys
 #      never overlap; only then read current/previous and the release list
-#   2. an interrupted switch (state/switch-in-progress) is resumed first: verified and
-#      committed, or rolled back; then the run ends
-#   3. fetch main and tags from the configured URL (timeout 300 s); take the highest
+#   2. an interrupted switch (state/switch-in-progress) is resumed first, whatever
+#      AUTO_UPDATE says: verified and committed, or rolled back; then the run ends
+#   3. AUTO_UPDATE=on needs tag signatures (AUTO_UPDATE_ALLOWED_SIGNERS) unless the root
+#      config says AUTO_UPDATE_ALLOW_UNSIGNED=1; otherwise alert and stop
+#   4. fetch main and tags from the configured URL (timeout 300 s); take the highest
 #      stable vX.Y.Z tag above the running release that is on main, not rolled back
-#      before, at most AUTO_UPDATE_PIN, and signed (when required). Off-main or unsigned
-#      tags are skipped, never block a lower valid one. Never a downgrade.
-#   4. notify mode: send "vB available" once per tag and stop.
-#   5. preflight: tools, package.json version == tag, free disk on each filesystem
-#      (release + 2 x (database + WAL)), current health. Alerts once per tag and reason.
-#   6. build releases/<tag>.tmp as the build user (pricechecker-build, no access to
+#      before, at most AUTO_UPDATE_PIN, signed (when required) and whose package.json
+#      says the tag's version. A tag failing a check is skipped (logged once) and never
+#      blocks a lower valid one. Never a downgrade.
+#   5. notify mode: send "vB available" once per tag and stop.
+#   6. preflight: tools, leftovers of interrupted builds removed, free disk on each
+#      filesystem (release + 2 x (database + WAL)), current health. Alerts once per tag
+#      and reason.
+#   7. build releases/<tag>.tmp as the build user (pricechecker-build, no access to
 #      shared/ or other releases), with a throwaway SQLITE_PATH and a per-build npm cache,
-#      under timeout --kill-after; then root:pricechecker, read-only for the app.
-#   7. switch, journalled phase by phase: pause syncs and alerts, stop the app, copy the
-#      database with VACUUM INTO (+ quick_check), switch `current`, start the app
-#   8. verify /api/health: a healthy answer within VERIFY_TIMEOUT, then VERIFY_PROBES
+#      under timeout --kill-after. Then, before root touches anything in it: every
+#      build-user process is gone (one still running fails the build), the tree is
+#      root:pricechecker and read-only for the app, and no path root writes to is a
+#      symlink (one is fails the build).
+#   8. switch, journalled phase by phase (each phase written and fsynced before the step
+#      it names): pause syncs and alerts, stop the app, copy the database with VACUUM INTO
+#      (+ quick_check, size and hash recorded), switch `current`, start the app. The free
+#      space for the copy and a rollback is checked again right before.
+#   9. verify /api/health: a healthy answer within VERIFY_TIMEOUT, then VERIFY_PROBES
 #      consecutive healthy answers VERIFY_PROBE_INTERVAL apart, each reporting the tag's
 #      version (required from v1.3.0; older releases may report none)
-#   9. on failure: stop, switch back, stage the pre-update copy next to the database and
-#      quick_check it, move the failed database files aside, rename the staged copy into
-#      place, start and verify. If that fails too: urgent alert (journal kept).
-#  10. un-pause syncs, prune old releases and copies, install the ops scripts from the
-#      same commit the release was built from
+#  10. on failure: stop, switch back, stage the pre-update copy next to the database,
+#      quick_check and fsync it, move the failed database files aside, rename the staged
+#      copy into place, start and verify. If that fails too: urgent alert (journal kept).
+#  11. commit (journalled) and only then un-pause syncs; prune old releases and copies,
+#      install the ops scripts from the same commit the release was built from
 #
 # Usage: auto-update.sh [--dry-run] [--retry-failed]
 #        auto-update.sh --rollback [--dry-run]
+#        auto-update.sh --resume
 #   --dry-run       say what would happen; change nothing (fetches into a throwaway repo)
 #   --retry-failed  also consider tags whose update was rolled back before
 #   --rollback      switch the code back to the `previous` release now (no database
 #                   restore; see the docs) and stop nightly runs from re-installing the
 #                   abandoned tag. With an interrupted switch pending, finishes that
 #                   switch backwards instead (and stops). Works whatever AUTO_UPDATE is.
+#   --resume        only resolve an interrupted switch, if there is one; never fetch or
+#                   update (deploy/price-checker-update-resume.service runs it at boot)
 #
 # Settings (environment wins over shared/.env; only these keys are read from the file,
 # and the file is parsed, never executed):
@@ -66,8 +79,12 @@
 # Root configuration, only from AUTO_UPDATE_CONF (default /etc/price-checker/auto-update.conf;
 # must be owned by root and not writable by group or others; parsed, never executed):
 #   AUTO_UPDATE_REPO_URL             repository to fetch (default the public GitHub URL)
-#   AUTO_UPDATE_VERIFY_SIGNATURES    1: deploy only tags with a valid SSH signature
-#   AUTO_UPDATE_ALLOWED_SIGNERS      root-owned ssh allowed-signers file (required with 1)
+#   AUTO_UPDATE_ALLOWED_SIGNERS      root-owned ssh allowed-signers file; when set, only
+#                                    tags with a valid SSH signature from it are deployed
+#   AUTO_UPDATE_VERIFY_SIGNATURES    default 1 with a signers file, else 0; 0 turns the
+#                                    check off explicitly, 1 without a file is refused
+#   AUTO_UPDATE_ALLOW_UNSIGNED       1: allow AUTO_UPDATE=on without signature checks
+#                                    (refused and alerted otherwise)
 # Paths and tuning (environment only): APP_BASE (/opt/pricechecker), APP_USER
 # (pricechecker), BUILD_USER (pricechecker-build), SERVICE (price-checker), MAIN_BRANCH
 # (main), STATE_DIR ($STATE_DIRECTORY or /var/lib/price-checker-update), MAINTENANCE_FLAG
@@ -98,11 +115,13 @@ die() {
 DRY_RUN=0
 RETRY_FAILED=0
 DO_ROLLBACK=0
+DO_RESUME=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --retry-failed) RETRY_FAILED=1 ;;
     --rollback) DO_ROLLBACK=1 ;;
+    --resume) DO_RESUME=1 ;;
     -h | --help)
       sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'
       exit 0
@@ -110,6 +129,7 @@ for arg in "$@"; do
     *) die "unknown argument: $arg (see --help)" ;;
   esac
 done
+if [[ "$DO_RESUME" == 1 && "$DO_ROLLBACK" == 1 ]]; then die "--resume and --rollback do not go together"; fi
 
 # --- Paths --------------------------------------------------------------------------
 APP_BASE="${APP_BASE:-/opt/pricechecker}"
@@ -219,19 +239,22 @@ DB="${SQLITE_PATH:-$SHARED/data/price-checker.db}"
 DATA_DIR="$(dirname -- "$DB")"
 
 # Root configuration: never from the environment, .env, or the app's checkout.
-unset AUTO_UPDATE_REPO_URL AUTO_UPDATE_VERIFY_SIGNATURES AUTO_UPDATE_ALLOWED_SIGNERS
+unset AUTO_UPDATE_REPO_URL AUTO_UPDATE_VERIFY_SIGNATURES AUTO_UPDATE_ALLOWED_SIGNERS AUTO_UPDATE_ALLOW_UNSIGNED
 if [[ -e "$CONF_FILE" || -L "$CONF_FILE" ]]; then
   trusted_file "$CONF_FILE" ||
     die "$CONF_FILE must be a regular file owned by root and not writable by group or others"
-  parse_kv "$CONF_FILE" 0 AUTO_UPDATE_REPO_URL AUTO_UPDATE_VERIFY_SIGNATURES AUTO_UPDATE_ALLOWED_SIGNERS
+  parse_kv "$CONF_FILE" 0 AUTO_UPDATE_REPO_URL AUTO_UPDATE_VERIFY_SIGNATURES AUTO_UPDATE_ALLOWED_SIGNERS \
+    AUTO_UPDATE_ALLOW_UNSIGNED
 fi
 REPO_URL="${AUTO_UPDATE_REPO_URL:-$DEFAULT_REPO_URL}"
-VERIFY_SIGNATURES="${AUTO_UPDATE_VERIFY_SIGNATURES:-0}"
 ALLOWED_SIGNERS="${AUTO_UPDATE_ALLOWED_SIGNERS:-}"
+# Signature checks are on as soon as an allowed-signers file is configured.
+if [[ -n "$ALLOWED_SIGNERS" ]]; then VERIFY_SIGNATURES="${AUTO_UPDATE_VERIFY_SIGNATURES:-1}"; else VERIFY_SIGNATURES="${AUTO_UPDATE_VERIFY_SIGNATURES:-0}"; fi
+ALLOW_UNSIGNED="${AUTO_UPDATE_ALLOW_UNSIGNED:-0}"
 [[ -n "$REPO_URL" && ! "$REPO_URL" =~ [[:space:]] ]] || die "AUTO_UPDATE_REPO_URL in $CONF_FILE is empty or contains whitespace"
-case "$VERIFY_SIGNATURES" in
-  0 | 1) ;;
-  *) die "AUTO_UPDATE_VERIFY_SIGNATURES in $CONF_FILE must be 0 or 1" ;;
+case "$VERIFY_SIGNATURES$ALLOW_UNSIGNED" in
+  [01][01]) ;;
+  *) die "AUTO_UPDATE_VERIFY_SIGNATURES and AUTO_UPDATE_ALLOW_UNSIGNED in $CONF_FILE must be 0 or 1" ;;
 esac
 
 case "$AUTO_UPDATE" in
@@ -243,11 +266,20 @@ if [[ -n "$AUTO_UPDATE_PIN" && ! "$AUTO_UPDATE_PIN" =~ $TAG_RE ]]; then
 fi
 notify_check_config || exit 1
 
-# Nothing to do, unless an interrupted switch is waiting to be resolved.
-if [[ "$AUTO_UPDATE" == "off" && "$DO_ROLLBACK" == 0 && ! -e "$JOURNAL" ]]; then
-  log "AUTO_UPDATE=off; nothing to do"
-  exit 0
-fi
+# Nothing to do, unless an interrupted switch is waiting to be resolved (checked again
+# under the lock).
+nothing_pending() {
+  [[ "$DO_ROLLBACK" == 0 && ! -e "$JOURNAL" ]] || return 0
+  if [[ "$DO_RESUME" == 1 ]]; then
+    log "no interrupted switch; nothing to resume"
+    exit 0
+  fi
+  if [[ "$AUTO_UPDATE" == "off" ]]; then
+    log "AUTO_UPDATE=off; nothing to do"
+    exit 0
+  fi
+}
+nothing_pending
 
 # --- Helpers ------------------------------------------------------------------------
 STAMP="$(date +%Y%m%d-%H%M%S)"
@@ -361,53 +393,66 @@ touch_flags() {
 }
 
 # --- Switch journal (shared/state/switch-in-progress) ---------------------------------
-# One KEY=VALUE file, replaced atomically (tmp + fsync + rename) at every phase:
-#   update:  stopping stopped snapshotted switched started verified
+# One KEY=VALUE file, replaced atomically at every phase: written to a temporary file,
+# fsynced, renamed over the journal, and the directory fsynced. Each phase is written
+# before the step it names is taken, so the journal never claims less than happened:
+#   update:  stopping stopped snapshotted switched started verified committed
 #            rollback rb-stopped rb-switched rb-staged rb-aside rb-restored rb-started
-#   manual:  stopping stopped switched started   (--rollback, code only)
-# Removed only when the update is committed or the rollback has finished.
-J_KIND="" J_FROM="" J_TO="" J_SHA="" J_PRE_COPY="" J_STAGED="" J_ASIDE="" J_PHASE="" J_REASON="" J_UPDATED=""
-journal_write() {
-  J_PHASE="$1"
+#   manual:  stopping   (--rollback, or a code-only rollback; resumed from the start)
+# A phase that cannot be written stops the switch where it is (see the callers). The
+# journal is removed only once the update is committed or the rollback has finished;
+# while it exists the app keeps syncs paused.
+J_KIND="" J_FROM="" J_TO="" J_SHA="" J_PRE_COPY="" J_PRE_SIZE="" J_PRE_SHA256="" J_PRE_SCHEMA=""
+J_STAGED="" J_ASIDE="" J_PHASE="" J_REASON="" J_UPDATED=""
+journal_write() { # PHASE: J_PHASE changes only when the phase is on disk
   local tmp="$JOURNAL.tmp-$$"
+  if [[ -n "$NON_ROOT_TEST" && "${AUTO_UPDATE_TEST_JOURNAL_FAIL_AT:-}" == "$1" ]]; then
+    log "WARNING: could not write the switch journal $JOURNAL (phase $1; test)"
+    return 1
+  fi
   if {
-    printf 'KIND=%s\nFROM=%s\nTO=%s\nSHA=%s\nPRE_COPY=%s\nSTAGED=%s\nASIDE=%s\nPHASE=%s\nREASON=%s\nPID=%s\nUPDATED=%s\n' \
-      "$J_KIND" "$J_FROM" "$J_TO" "$J_SHA" "$J_PRE_COPY" "$J_STAGED" "$J_ASIDE" "$J_PHASE" \
-      "$(printf '%s' "$J_REASON" | tr -d '\n\r' | cut -c 1-300)" "$$" "$(date '+%F %T %z')" >"$tmp" &&
-      chmod 600 -- "$tmp" && { sync -- "$tmp" 2>/dev/null || true; } && mv -f -- "$tmp" "$JOURNAL"
+    printf 'KIND=%s\nFROM=%s\nTO=%s\nSHA=%s\nPRE_COPY=%s\nPRE_SIZE=%s\nPRE_SHA256=%s\nPRE_SCHEMA=%s\nSTAGED=%s\nASIDE=%s\nPHASE=%s\nREASON=%s\nPID=%s\nUPDATED=%s\n' \
+      "$J_KIND" "$J_FROM" "$J_TO" "$J_SHA" "$J_PRE_COPY" "$J_PRE_SIZE" "$J_PRE_SHA256" "$J_PRE_SCHEMA" \
+      "$J_STAGED" "$J_ASIDE" "$1" "$(printf '%s' "$J_REASON" | tr -d '\n\r' | cut -c 1-300)" "$$" \
+      "$(date '+%F %T %z')" >"$tmp" &&
+      chmod 600 -- "$tmp" && sync -- "$tmp" && mv -f -- "$tmp" "$JOURNAL" && sync -- "$SHARED_STATE"
   } 2>/dev/null; then
+    J_PHASE="$1"
     crash_point "$1"
     return 0
   fi
   rm -f -- "$tmp" 2>/dev/null || true
   log "WARNING: could not write the switch journal $JOURNAL (phase $1)"
-  crash_point "$1"
   return 1
 }
 journal_clear() { rm -f -- "$JOURNAL" 2>/dev/null || log "WARNING: could not remove $JOURNAL"; }
 phase_rank() {
   case "$1" in
     stopping) echo 1 ;; stopped) echo 2 ;; snapshotted) echo 3 ;; switched) echo 4 ;;
-    started) echo 5 ;; verified) echo 6 ;;
+    started) echo 5 ;; verified) echo 6 ;; committed) echo 7 ;;
     rollback) echo 10 ;; rb-stopped) echo 11 ;; rb-switched) echo 12 ;; rb-staged) echo 13 ;;
     rb-aside) echo 14 ;; rb-restored) echo 15 ;; rb-started) echo 16 ;;
     *) echo 0 ;;
   esac
 }
 journal_read() { # parse and validate; returns 1 when the journal is unusable
-  local KIND="" FROM="" TO="" SHA="" PRE_COPY="" STAGED="" ASIDE="" PHASE="" REASON="" UPDATED=""
-  parse_kv "$JOURNAL" 0 KIND FROM TO SHA PRE_COPY STAGED ASIDE PHASE REASON UPDATED
-  J_KIND="$KIND" J_FROM="$FROM" J_TO="$TO" J_SHA="$SHA" J_PRE_COPY="$PRE_COPY" J_STAGED="$STAGED"
-  J_ASIDE="$ASIDE" J_PHASE="$PHASE" J_REASON="$REASON" J_UPDATED="$UPDATED"
+  local KIND="" FROM="" TO="" SHA="" PRE_COPY="" PRE_SIZE="" PRE_SHA256="" PRE_SCHEMA="" STAGED="" ASIDE=""
+  local PHASE="" REASON="" UPDATED=""
+  parse_kv "$JOURNAL" 0 KIND FROM TO SHA PRE_COPY PRE_SIZE PRE_SHA256 PRE_SCHEMA STAGED ASIDE PHASE REASON UPDATED
+  J_KIND="$KIND" J_FROM="$FROM" J_TO="$TO" J_SHA="$SHA" J_PRE_COPY="$PRE_COPY" J_PRE_SIZE="$PRE_SIZE"
+  J_PRE_SHA256="$PRE_SHA256" J_PRE_SCHEMA="$PRE_SCHEMA" J_STAGED="$STAGED" J_ASIDE="$ASIDE"
+  J_PHASE="$PHASE" J_REASON="$REASON" J_UPDATED="$UPDATED"
   [[ "$J_KIND" == update || "$J_KIND" == manual ]] || return 1
   [[ "$J_FROM" =~ $TAG_RE && "$J_TO" =~ $TAG_RE && "$J_FROM" != "$J_TO" ]] || return 1
   (($(phase_rank "$J_PHASE") > 0)) || return 1
   [[ -z "$J_SHA" || "$J_SHA" =~ ^[0-9a-f]{40}$ ]] || return 1
+  [[ -z "$J_PRE_SIZE" || "$J_PRE_SIZE" =~ ^[0-9]+$ ]] || return 1
+  [[ -z "$J_PRE_SHA256$J_PRE_SCHEMA" || ("$J_PRE_SHA256" =~ ^[0-9a-f]{64}$ && "$J_PRE_SCHEMA" =~ ^[0-9a-f]{64}$) ]] || return 1
   if [[ "$J_KIND" == update ]]; then
     [[ "$J_PRE_COPY" == "$PRE_DIR"/price-checker-*.db && "$J_PRE_COPY" != *..* ]] || return 1
     [[ -z "$J_STAGED" || ("$J_STAGED" == "$DATA_DIR"/.rollback-*.db && "$J_STAGED" != *..*) ]] || return 1
     [[ -z "$J_ASIDE" || ("$J_ASIDE" == "$DATA_DIR"/failed-update-* && "$J_ASIDE" != *..*) ]] || return 1
-  elif (($(phase_rank "$J_PHASE") > 5)); then
+  elif [[ "$J_PHASE" != stopping ]]; then
     return 1
   fi
   return 0
@@ -524,8 +569,37 @@ db_files_present() { # any of the live database files
   done
   return 1
 }
-quick_check() { # $1 database file (read as the app user); prints the result
-  as_app sqlite3 "$1" "PRAGMA quick_check;" 2>&1 || true
+# Read-only checks, as the app user. A missing or empty file never passes: sqlite3 would
+# create or accept an empty database and call it "ok".
+quick_check() { # $1 database file; prints "ok" or what is wrong
+  if ! as_app test -f "$1" || ! as_app test -s "$1"; then
+    echo "missing or empty: $1"
+    return 0
+  fi
+  as_app sqlite3 -readonly "$1" "PRAGMA quick_check;" 2>&1 || true
+}
+schema_sig() { # $1 database file; sha256 of its schema, empty when it has none
+  local s
+  s="$(as_app sqlite3 -readonly "$1" "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name;" 2>/dev/null)" || return 0
+  [[ -n "$s" ]] && printf '%s' "$s" | sha256sum | cut -c 1-64
+  return 0
+}
+file_sha256() { as_app sha256sum -- "$1" 2>/dev/null | cut -c 1-64; }
+# The live database is the restored pre-update copy: present, non-empty, passes a
+# read-only quick_check, has the copy's schema and, while no app has opened it since
+# ($1 = 1), the copy's exact size and sha256. Sets RESTORED_REASON when not.
+db_is_restored() {
+  local check
+  RESTORED_REASON=""
+  check="$(quick_check "$DB")"
+  if [[ "$check" != ok ]]; then
+    RESTORED_REASON="quick_check: $(printf '%s' "$check" | head -n 2)"
+  elif [[ -z "$J_PRE_SCHEMA" || "$(schema_sig "$DB")" != "$J_PRE_SCHEMA" ]]; then
+    RESTORED_REASON="its schema is not the pre-update copy's"
+  elif [[ "$1" == 1 ]] && [[ "$(as_app stat -c %s -- "$DB")" != "$J_PRE_SIZE" || "$(file_sha256 "$DB")" != "$J_PRE_SHA256" ]]; then
+    RESTORED_REASON="its size or sha256 is not the pre-update copy's"
+  fi
+  [[ -z "$RESTORED_REASON" ]]
 }
 
 # --- Pruning and ops scripts -----------------------------------------------------------
@@ -612,18 +686,34 @@ housekeeping() {
 # FROM, TO, PRE_COPY, SHA are set by the caller (fresh update or a resumed journal).
 FROM="" TO="" PRE_COPY="" SHA=""
 UPDATE_RESULT=""
+RESUMING=0
 
 finish_exit() { # $1 exit code: leave the switch deliberately
   SWITCH_ACTIVE=0
   exit "$1"
 }
 
-# Nothing switched yet (or the switch never started the new release): back on FROM with
-# the database untouched.
+# A phase after the switch could not be journalled: leave everything as it is (the
+# journal still names the last phase that is true, and syncs stay paused while it
+# exists) and call a human. The next run, or --resume, picks it up from there.
+hold_switch() { # REASON
+  log "ERROR: $1; leaving the switch where it is"
+  clear_flag
+  send "[${ALERT_NAME}] URGENT: update ${FROM} → ${TO} stopped half way: $1. current -> $(release_of "$CURRENT_LINK"), ${SERVICE} $(svc is-active "$SERVICE" 2>/dev/null || true). Syncs stay paused while ${JOURNAL} exists. Fix the cause (disk full?), then run: sudo ${OPS_BIN}/auto-update.sh --resume. Log: $(log_tail 8)" \
+    "Price checker update on hold" "rotating_light" "urgent"
+  finish_exit 2
+}
+
+# TO never ran (the journal never got to `started`): back on FROM with the database
+# untouched. The pre-update copy is deleted only by the run that made it; a resumed run
+# leaves it to pruning.
 abort_before_switch() {
   log "ERROR: $1"
-  as_app rm -f -- "$PRE_COPY" "$PRE_COPY-journal" "$PRE_COPY-wal" "$PRE_COPY-shm" 2>/dev/null || true
+  if [[ "$RESUMING" == 0 ]]; then
+    as_app rm -f -- "$PRE_COPY" "$PRE_COPY-journal" "$PRE_COPY-wal" "$PRE_COPY-shm" 2>/dev/null || true
+  fi
   local note="restarted on ${FROM}" rc=1
+  stop_service || log "WARNING: could not stop $SERVICE"
   if ! point_link "$CURRENT_LINK" "$FROM"; then
     note="could NOT point current back at ${FROM}"
     rc=2
@@ -647,7 +737,9 @@ abort_before_switch() {
   finish_exit "$rc"
 }
 
-snapshot_db() { # VACUUM INTO the pre-update copy; quick_check it
+# VACUUM INTO the pre-update copy, quick_check and fsync it, and record its size, sha256
+# and schema (a rollback checks the restored database against them).
+snapshot_db() {
   local sq="'" check
   as_app rm -f -- "$PRE_COPY" "$PRE_COPY-journal" || return 1
   as_app sqlite3 -cmd ".timeout 30000" "$DB" "VACUUM INTO '${PRE_COPY//$sq/$sq$sq}'" || {
@@ -663,10 +755,22 @@ snapshot_db() { # VACUUM INTO the pre-update copy; quick_check it
     SNAPSHOT_REASON="quick_check on the pre-update copy: $(printf '%s' "$check" | head -n 3)"
     return 1
   }
+  J_PRE_SIZE="$(as_app stat -c %s -- "$PRE_COPY")"
+  J_PRE_SHA256="$(file_sha256 "$PRE_COPY")"
+  J_PRE_SCHEMA="$(schema_sig "$PRE_COPY")"
+  [[ -n "$J_PRE_SIZE" && -n "$J_PRE_SHA256" && -n "$J_PRE_SCHEMA" ]] || {
+    SNAPSHOT_REASON="could not fingerprint the pre-update copy (empty schema?)"
+    return 1
+  }
+  as_app sync -- "$PRE_COPY" "$PRE_DIR" || {
+    SNAPSHOT_REASON="could not fsync the pre-update copy"
+    return 1
+  }
 }
 
 update_switch() { # fresh update: everything built and checked
-  J_KIND=update J_FROM="$FROM" J_TO="$TO" J_SHA="$SHA" J_PRE_COPY="$PRE_COPY" J_STAGED="" J_ASIDE="" J_REASON=""
+  J_KIND=update J_FROM="$FROM" J_TO="$TO" J_SHA="$SHA" J_PRE_COPY="$PRE_COPY" J_PRE_SIZE="" J_PRE_SHA256=""
+  J_PRE_SCHEMA="" J_STAGED="" J_ASIDE="" J_REASON=""
   set_flag "$FROM -> $TO"
   sync_pause_set "$FROM -> $TO" || {
     clear_flag
@@ -680,26 +784,34 @@ update_switch() { # fresh update: everything built and checked
   SWITCH_ACTIVE=1
   log "stopping $SERVICE"
   stop_service || abort_before_switch "could not stop $SERVICE"
-  journal_write stopped || true
+  journal_write stopped || abort_before_switch "could not write the switch journal (phase stopped)"
   log "copying the database to $PRE_COPY"
   touch_flags
   SNAPSHOT_REASON=""
   snapshot_db || abort_before_switch "${SNAPSHOT_REASON:-pre-update database copy failed}"
-  journal_write snapshotted || true
+  journal_write snapshotted || abort_before_switch "could not write the switch journal (phase snapshotted)"
   touch_flags
+  # Journalled before the link moves: a crash in between is finished forwards.
+  journal_write switched || abort_before_switch "could not write the switch journal (phase switched)"
   log "switching current: $FROM -> $TO"
   point_link "$CURRENT_LINK" "$TO" || abort_before_switch "could not repoint $CURRENT_LINK"
-  journal_write switched || true
+  crash_point linked
+  start_and_verify
+}
+
+start_and_verify() { # current is on TO, the service is stopped
+  if (($(phase_rank "$J_PHASE") < $(phase_rank started))); then
+    journal_write started || abort_before_switch "could not write the switch journal (phase started)"
+  fi
   log "starting $SERVICE on $TO (migrations run on first start)"
   START_OK=1
   svc start "$SERVICE" || START_OK=0
-  journal_write started || true
   verify_and_finish
 }
 
 verify_and_finish() {
   if ((START_OK)) && verify_release "$TO"; then
-    journal_write verified || true
+    journal_write verified || hold_switch "could not write the switch journal (phase verified)"
     commit_update
   else
     ((START_OK)) || VERIFY_REASON="systemctl start $SERVICE failed"
@@ -712,10 +824,16 @@ verify_and_finish() {
   fi
 }
 
+# `committed` is on disk before syncs resume: from there on recovery only goes forward,
+# so nothing a sync writes is ever rolled back.
 commit_update() {
+  if [[ "$J_PHASE" != committed ]]; then
+    journal_write committed || hold_switch "could not write the switch journal (phase committed)"
+  fi
   point_link "$PREVIOUS_LINK" "$FROM" || log "WARNING: could not repoint $PREVIOUS_LINK"
   failed_tag_remove "$TO"
   sync_pause_clear
+  crash_point unpaused
   journal_clear
   clear_flag
   SWITCH_ACTIVE=0
@@ -733,29 +851,26 @@ rollback_fail() {
     db_note="the database was NOT restored (live files untouched or moved to ${J_ASIDE:-?})"
   fi
   clear_flag # let health-alert.sh report the outage from now on
-  send "[${ALERT_NAME}] URGENT: update to ${TO} failed (${J_REASON}) and the rollback to ${FROM} failed: $1; ${db_note}. The journal ${JOURNAL} is kept: fix the cause, then run: sudo ${OPS_BIN}/auto-update.sh --rollback (resumes the rollback). Log: $(log_tail 10)" \
+  send "[${ALERT_NAME}] URGENT: update to ${TO} failed (${J_REASON}) and the rollback to ${FROM} failed: $1; ${db_note}. The journal ${JOURNAL} is kept (syncs stay paused): fix the cause, then run: sudo ${OPS_BIN}/auto-update.sh --rollback (resumes the rollback). Log: $(log_tail 10)" \
     "Price checker rollback FAILED" "rotating_light" "urgent"
   finish_exit 2
 }
 
 # Restore the pre-update copy, resumable at every step. The copy is staged next to the
-# database (same filesystem) and quick_checked before any live file is moved; the
-# switch itself is a rename.
+# database (same filesystem), checked and fsynced before any live file is moved; the
+# switch itself is a rename. A database that looks restored is checked, never assumed.
 restore_db() {
-  local entry check f
+  local entry check f strict=0
   entry="$(phase_rank "$J_PHASE")"
-  if ((entry >= $(phase_rank rb-restored))); then
-    log "database already restored"
-    return 0
-  fi
-  if ((entry >= $(phase_rank rb-staged))) && ! as_app test -e "$J_STAGED"; then
-    # Staged earlier and gone: the final rename happened.
-    check="$(quick_check "$DB")"
-    if [[ "$check" == "ok" ]]; then
-      log "database already restored (interrupted after the rename)"
+  if ((entry >= $(phase_rank rb-restored))) || { ((entry >= $(phase_rank rb-staged))) && ! as_app test -e "$J_STAGED"; }; then
+    # Restored before the interruption (the staged copy is gone once renamed). Byte for
+    # byte the copy while no app has opened it, i.e. before rb-started.
+    ((entry >= $(phase_rank rb-started))) || strict=1
+    if db_is_restored "$strict"; then
+      log "database already restored (checked$( ((strict)) && echo ', byte for byte'))"
       return 0
     fi
-    log "WARNING: staged copy gone and $DB not usable ($check); staging again"
+    log "WARNING: $DB is not the restored pre-update copy ($RESTORED_REASON); restoring it again"
     entry=0
   fi
   if ((entry < $(phase_rank rb-staged))); then
@@ -771,22 +886,33 @@ restore_db() {
       return 1
     fi
     check="$(quick_check "$J_STAGED.part")"
+    if [[ "$check" == ok && -n "$J_PRE_SHA256" && "$(file_sha256 "$J_STAGED.part")" != "$J_PRE_SHA256" ]]; then
+      check="sha256 differs from the one recorded at the snapshot"
+    fi
     if [[ "$check" != "ok" ]]; then
       as_app rm -f -- "$J_STAGED.part" || true
-      RESTORE_REASON="the staged copy failed quick_check ($(printf '%s' "$check" | head -n 2)); live database files untouched"
+      RESTORE_REASON="the staged copy failed its check ($(printf '%s' "$check" | head -n 2)); live database files untouched"
       return 1
     fi
-    as_app mv -f -- "$J_STAGED.part" "$J_STAGED" || {
-      RESTORE_REASON="could not rename the staged copy"
+    if ! as_app sync -- "$J_STAGED.part" || ! as_app mv -f -- "$J_STAGED.part" "$J_STAGED" || ! as_app sync -- "$DATA_DIR"; then
+      RESTORE_REASON="could not fsync and rename the staged copy; live database files untouched"
+      return 1
+    fi
+    journal_write rb-staged || {
+      RESTORE_REASON="could not write the switch journal (phase rb-staged); live database files untouched"
       return 1
     }
-    journal_write rb-staged || true
   fi
   as_app mkdir -p -m 700 -- "$J_ASIDE" || {
     RESTORE_REASON="could not create $J_ASIDE"
     return 1
   }
-  journal_write rb-aside || true
+  if (($(phase_rank "$J_PHASE") < $(phase_rank rb-aside))); then
+    journal_write rb-aside || {
+      RESTORE_REASON="could not write the switch journal (phase rb-aside); live database files untouched"
+      return 1
+    }
+  fi
   for f in "$DB" "$DB-wal" "$DB-shm"; do
     if as_app test -e "$f" || as_app test -L "$f"; then
       as_app mv --backup=numbered -- "$f" "$J_ASIDE/" || {
@@ -806,6 +932,10 @@ restore_db() {
     return 1
   }
   as_app chmod 600 -- "$DB" || true
+  as_app sync -- "$DB" "$DATA_DIR" || {
+    RESTORE_REASON="could not fsync the restored database"
+    return 1
+  }
   log "restored the database from $PRE_COPY"
   return 0
 }
@@ -814,19 +944,31 @@ rollback_update() { # roll TO back to FROM; resumable from any rollback phase
   if (($(phase_rank "$J_PHASE") < $(phase_rank rollback))); then
     J_STAGED="$DATA_DIR/.rollback-$STAMP.db"
     J_ASIDE="$DATA_DIR/failed-update-$STAMP-$TO"
-    journal_write rollback || true
+    if ! journal_write rollback; then
+      J_STAGED="" J_ASIDE=""
+      rollback_fail "could not write the switch journal (phase rollback); nothing was rolled back, current -> $(release_of "$CURRENT_LINK")"
+    fi
   fi
   log "rolling back to $FROM"
   touch_flags
   stop_service || rollback_fail "could not stop $SERVICE"
-  (($(phase_rank "$J_PHASE") >= $(phase_rank rb-stopped))) || journal_write rb-stopped || true
+  if (($(phase_rank "$J_PHASE") < $(phase_rank rb-stopped))); then
+    journal_write rb-stopped || rollback_fail "could not write the switch journal (phase rb-stopped; app left stopped)"
+  fi
   point_link "$CURRENT_LINK" "$FROM" || rollback_fail "could not repoint $CURRENT_LINK to $FROM"
-  (($(phase_rank "$J_PHASE") >= $(phase_rank rb-switched))) || journal_write rb-switched || true
+  if (($(phase_rank "$J_PHASE") < $(phase_rank rb-switched))); then
+    journal_write rb-switched || rollback_fail "could not write the switch journal (phase rb-switched; app left stopped)"
+  fi
   RESTORE_REASON=""
   restore_db || rollback_fail "${RESTORE_REASON:-database restore failed} (app left stopped)"
-  (($(phase_rank "$J_PHASE") >= $(phase_rank rb-restored))) || journal_write rb-restored || true
+  if (($(phase_rank "$J_PHASE") < $(phase_rank rb-restored))); then
+    journal_write rb-restored || rollback_fail "could not write the switch journal (phase rb-restored; app left stopped)"
+  fi
+  # Journalled before the start: from rb-started on, FROM may have opened the database.
+  if (($(phase_rank "$J_PHASE") < $(phase_rank rb-started))); then
+    journal_write rb-started || rollback_fail "could not write the switch journal (phase rb-started; app left stopped)"
+  fi
   svc start "$SERVICE" || rollback_fail "systemctl start $SERVICE failed on $FROM"
-  (($(phase_rank "$J_PHASE") >= $(phase_rank rb-started))) || journal_write rb-started || true
   verify_release "$FROM" || rollback_fail "$FROM is not healthy either: $VERIFY_REASON"
   # Recovered. Bookkeeping now, and never fatal.
   failed_tag_add "$TO"
@@ -840,48 +982,77 @@ rollback_update() { # roll TO back to FROM; resumable from any rollback phase
   UPDATE_RESULT=rolledback
 }
 
-# --rollback: code only. FROM is the release being abandoned, TO the target.
+# Code only (--rollback, or a verified release that is no longer healthy): FROM is the
+# release being abandoned, TO the target; the database is kept. Every step can be redone,
+# so an interrupted one starts over.
 manual_rollback_finish() {
+  local how="by hand"
+  [[ "$J_REASON" == --rollback ]] || how="(code only; ${J_REASON})"
   if ! stop_service; then
+    sync_pause_clear
     journal_clear
     clear_flag
-    send "[${ALERT_NAME}] URGENT: manual rollback ${FROM} → ${TO}: could not stop ${SERVICE} (current -> $(release_of "$CURRENT_LINK")). Needs a human." \
+    send "[${ALERT_NAME}] URGENT: rollback ${FROM} → ${TO}: could not stop ${SERVICE} (current -> $(release_of "$CURRENT_LINK")). Needs a human." \
       "Price checker rollback FAILED" "rotating_light" "urgent"
     log "ERROR: could not stop $SERVICE; current -> $(release_of "$CURRENT_LINK")"
     finish_exit 2
   fi
-  (($(phase_rank "$J_PHASE") >= $(phase_rank stopped))) || journal_write stopped || true
+  crash_point stopped
   if ! point_link "$CURRENT_LINK" "$TO"; then
     svc start "$SERVICE" || true
+    sync_pause_clear
     journal_clear
     clear_flag
-    send "[${ALERT_NAME}] URGENT: manual rollback ${FROM} → ${TO}: could not repoint ${CURRENT_LINK}; restarted on $(release_of "$CURRENT_LINK"). Needs a human." \
+    send "[${ALERT_NAME}] URGENT: rollback ${FROM} → ${TO}: could not repoint ${CURRENT_LINK}; restarted on $(release_of "$CURRENT_LINK"). Needs a human." \
       "Price checker rollback FAILED" "rotating_light" "urgent"
     finish_exit 2
   fi
   point_link "$PREVIOUS_LINK" "$FROM" || log "WARNING: could not repoint $PREVIOUS_LINK"
-  journal_write switched || true
   svc start "$SERVICE" || true
-  journal_write started || true
   local ok=0
   verify_release "$TO" && ok=1
   failed_tag_add "$FROM"
+  sync_pause_clear
   journal_clear
   clear_flag
   SWITCH_ACTIVE=0
   if ((ok)); then
-    send "[${ALERT_NAME}] Rolled back by hand: ${FROM} → ${TO}. ${FROM} is skipped by nightly updates until it is removed from ${FAILED_TAGS_FILE}." \
+    send "[${ALERT_NAME}] Rolled back ${how}: ${FROM} → ${TO}. ${FROM} is skipped by nightly updates until it is removed from ${FAILED_TAGS_FILE}." \
       "Price checker rolled back" "leftwards_arrow_with_hook" "default"
     exit 0
   fi
   log "ERROR: $TO is not healthy after the rollback: $VERIFY_REASON"
-  send "[${ALERT_NAME}] URGENT: manual rollback ${FROM} → ${TO} is not healthy (${VERIFY_REASON}). Needs a human." \
+  send "[${ALERT_NAME}] URGENT: rollback ${how} ${FROM} → ${TO} is not healthy (${VERIFY_REASON}). Needs a human." \
     "Price checker rollback FAILED" "rotating_light" "urgent"
   exit 2
 }
 
+# TO was verified but not committed: keep its database (it ran healthy on it) and put
+# FROM's code back, as --rollback would.
+code_only_rollback() { # REASON
+  J_KIND=manual J_FROM="$TO" J_TO="$FROM" J_SHA="" J_PRE_COPY="" J_PRE_SIZE="" J_PRE_SHA256="" J_PRE_SCHEMA=""
+  J_STAGED="" J_ASIDE="" J_REASON="$1"
+  journal_write stopping || hold_switch "could not write the switch journal for a code-only rollback ($1)"
+  FROM="$J_FROM" TO="$J_TO"
+  log "rolling back (code only, database kept): $FROM -> $TO: $1"
+  manual_rollback_finish
+}
+
+# Verified before the interruption: restart it and commit, or roll back the code only.
+resume_verified() { # forward | back
+  [[ "$1" == forward ]] || code_only_rollback "rollback requested (--rollback) after $TO was verified"
+  START_OK=1
+  { stop_service && point_link "$CURRENT_LINK" "$TO" && svc start "$SERVICE"; } || START_OK=0
+  if ((START_OK)) && verify_release "$TO"; then
+    commit_update
+    return 0
+  fi
+  ((START_OK)) || VERIFY_REASON="could not restart $SERVICE on $TO"
+  code_only_rollback "$TO was verified before the interruption but is not healthy now: $VERIFY_REASON"
+}
+
 # Resolve an interrupted switch. $1: forward (normal run: verify a started release and
-# commit it, or roll back) or back (--rollback: never commit; roll back).
+# commit it, or roll back) or back (--rollback: never commit an unverified release).
 resume_journal() {
   local direction="$1" rank
   if ! journal_read; then
@@ -898,33 +1069,46 @@ resume_journal() {
   fi
   set_flag "resume $FROM -> $TO"
   SWITCH_ACTIVE=1
+  RESUMING=1
   if [[ "$J_KIND" == manual ]]; then
     manual_rollback_finish
   fi
   [[ -n "$J_REASON" ]] || J_REASON="an earlier run was interrupted (phase $J_PHASE)"
+  # The disk wins over the journal: `switched` is written before current moves, so current
+  # on TO means the switch happened, whatever earlier phase the journal shows.
+  if ((rank < $(phase_rank switched))) && [[ "$(release_of "$CURRENT_LINK")" == "$TO" ]]; then
+    log "current already points at $TO: resuming from phase switched, not $J_PHASE"
+    J_PHASE=switched
+    rank="$(phase_rank switched)"
+  fi
+  if ((rank == $(phase_rank committed))); then
+    log "$TO was committed before the interruption: finishing the commit (never rolled back)"
+    commit_update
+    [[ "$direction" == forward ]] || log "run --rollback again to go back to $FROM (code only)"
+    return 0
+  fi
   if ((rank <= $(phase_rank snapshotted))); then
     abort_before_switch "an earlier run was interrupted before the switch (phase $J_PHASE)"
   fi
   sync_pause_set "resume $FROM -> $TO" || log "WARNING: could not refresh $SYNC_PAUSE_FILE"
   if ((rank >= $(phase_rank rollback))); then
     rollback_update
+  elif ((rank == $(phase_rank verified))); then
+    resume_verified "$direction"
   elif [[ "$direction" == back ]]; then
     J_REASON="rollback requested (--rollback) while ${TO} was not yet verified"
     rollback_update
   else
-    # switched / started / verified: finish the verification.
-    if ! point_link "$CURRENT_LINK" "$TO"; then
+    # switched / started: start TO again from a stopped service and verify it.
+    if ! stop_service; then
+      J_REASON="could not stop $SERVICE while resuming"
+      rollback_update
+    elif ! point_link "$CURRENT_LINK" "$TO"; then
       J_REASON="could not point $CURRENT_LINK at $TO while resuming"
       rollback_update
-      return 0
+    else
+      start_and_verify
     fi
-    START_OK=1
-    if ! svc is-active --quiet "$SERVICE"; then
-      log "starting $SERVICE on $TO"
-      svc start "$SERVICE" || START_OK=0
-    fi
-    (($(phase_rank "$J_PHASE") >= $(phase_rank started))) || journal_write started || true
-    verify_and_finish
   fi
 }
 
@@ -978,10 +1162,7 @@ if [[ -e "$JOURNAL" ]]; then
   fi
   exit 1
 fi
-if [[ "$AUTO_UPDATE" == "off" && "$DO_ROLLBACK" == 0 ]]; then
-  log "AUTO_UPDATE=off; nothing to do"
-  exit 0
-fi
+nothing_pending
 
 CURRENT_TAG="$(release_of "$CURRENT_LINK")"
 [[ -n "$CURRENT_TAG" ]] || die "$CURRENT_LINK does not point at a release directory"
@@ -1000,11 +1181,22 @@ if [[ "$DO_ROLLBACK" == 1 ]]; then
     exit 0
   fi
   log "rolling back: $FROM -> $TO (code only; the database is not restored)"
-  J_KIND=manual J_FROM="$FROM" J_TO="$TO" J_SHA="" J_PRE_COPY="" J_STAGED="" J_ASIDE="" J_REASON="--rollback"
+  J_KIND=manual J_FROM="$FROM" J_TO="$TO" J_SHA="" J_PRE_COPY="" J_PRE_SIZE="" J_PRE_SHA256="" J_PRE_SCHEMA=""
+  J_STAGED="" J_ASIDE="" J_REASON="--rollback"
   set_flag "rollback $FROM -> $TO"
   journal_write stopping || die "could not write the switch journal $JOURNAL"
   SWITCH_ACTIVE=1
   manual_rollback_finish
+fi
+
+# --- Tag signatures required for AUTO_UPDATE=on ----------------------------------------
+if [[ "$AUTO_UPDATE" == on && "$VERIFY_SIGNATURES" != 1 ]]; then
+  if [[ "$ALLOW_UNSIGNED" != 1 ]]; then
+    alert_once "unsigned" "[${ALERT_NAME}] Auto-update refused to run: AUTO_UPDATE=on needs tag signature checks. Set AUTO_UPDATE_ALLOWED_SIGNERS in ${CONF_FILE} (docs: Tag signatures), or AUTO_UPDATE_ALLOW_UNSIGNED=1 there to deploy unsigned tags." \
+      "Price checker update blocked" "warning" "high"
+    die "AUTO_UPDATE=on without tag signature checks: set AUTO_UPDATE_ALLOWED_SIGNERS (or AUTO_UPDATE_ALLOW_UNSIGNED=1) in $CONF_FILE"
+  fi
+  log "WARNING: AUTO_UPDATE=on without tag signature checks (AUTO_UPDATE_ALLOW_UNSIGNED=1 in $CONF_FILE)"
 fi
 
 # --- Pick the release ----------------------------------------------------------------
@@ -1046,6 +1238,15 @@ tag_signed() {
   git --git-dir="$GIT_Q" -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$ALLOWED_SIGNERS" \
     verify-tag -- "$1" >/dev/null 2>&1
 }
+pkg_version() { # version in package.json at commit $1
+  local json
+  json="$(git --git-dir="$GIT_Q" show "$1:package.json" 2>/dev/null)" || return 0
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$json" | jq -r 'if type == "object" then (.version // empty) else empty end' 2>/dev/null || true
+  else
+    printf '%s' "$json" | sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+  fi
+}
 
 # Highest first; the first tag that passes every check wins. A tag that fails one is
 # skipped and never blocks a lower valid tag.
@@ -1053,6 +1254,7 @@ TARGET=""
 SKIPPED_FAILED=()
 SKIPPED_OFF_MAIN=()
 SKIPPED_UNSIGNED=()
+SKIPPED_VERSION=()
 while IFS= read -r tag; do
   [[ "$tag" =~ $TAG_RE ]] || continue # stable vX.Y.Z only; pre-releases are ignored
   ver_gt "$tag" "$CURRENT_TAG" || break # sorted: nothing below is newer (never a downgrade)
@@ -1069,6 +1271,11 @@ while IFS= read -r tag; do
     SKIPPED_UNSIGNED+=("$tag")
     continue
   fi
+  pkg_ver="$(pkg_version "refs/tags/$tag^{commit}")"
+  if [[ "$pkg_ver" != "${tag#v}" ]]; then
+    SKIPPED_VERSION+=("$tag (says '${pkg_ver}')")
+    continue
+  fi
   TARGET="$tag"
   break
 done < <(git --git-dir="$GIT_Q" for-each-ref --format='%(refname:strip=2)' refs/tags | sort -rV)
@@ -1081,6 +1288,9 @@ if ((${#SKIPPED_OFF_MAIN[@]})); then
 fi
 if ((${#SKIPPED_UNSIGNED[@]})); then
   log "skipping ${SKIPPED_UNSIGNED[*]}: no valid signature from $ALLOWED_SIGNERS"
+fi
+if ((${#SKIPPED_VERSION[@]})); then
+  log "skipping ${SKIPPED_VERSION[*]}: package.json version is not the tag's (tagged without bumping the version)"
 fi
 if [[ -z "$TARGET" ]]; then
   log "up to date: running $CURRENT_TAG${AUTO_UPDATE_PIN:+ (pinned to $AUTO_UPDATE_PIN)}"
@@ -1115,7 +1325,7 @@ preflight_fail() { # KEY MESSAGE
     "Price checker update not started" "warning" "high"
   exit 1
 }
-for tool in git flock curl runuser systemctl sqlite3 du df timeout tar; do
+for tool in git flock curl runuser systemctl sqlite3 du df timeout tar pgrep pkill sha256sum; do
   command -v "$tool" >/dev/null 2>&1 || preflight_fail tools "required tool missing: $tool"
 done
 id "$BUILD_USER" >/dev/null 2>&1 || preflight_fail build-user "build user $BUILD_USER does not exist (scripts/migrate-to-release-layout.sh creates it)"
@@ -1128,22 +1338,37 @@ runuser -u "$BUILD_USER" -- env PATH="$BUILD_PATH" sh -c 'command -v npm && comm
 if [[ -e "$RELEASES/$TO" && "$TO" == "$PREVIOUS_TAG" ]]; then
   preflight_fail previous "$RELEASES/$TO exists and is the previous release; move it away by hand first"
 fi
-pkg_version() { # version in package.json at commit $1
-  local json
-  json="$(git --git-dir="$GIT_Q" show "$1:package.json" 2>/dev/null)" || return 0
-  if command -v jq >/dev/null 2>&1; then
-    printf '%s' "$json" | jq -r 'if type == "object" then (.version // empty) else empty end' 2>/dev/null || true
-  else
-    printf '%s' "$json" | sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
-  fi
-}
-pkg_ver="$(pkg_version "$SHA")"
-[[ "$pkg_ver" == "${TO#v}" ]] ||
-  preflight_fail version "package.json at $TO says version '${pkg_ver}', not ${TO#v}; the release was tagged without bumping the version"
 
-# Free space on each filesystem: the release and npm's cache where releases live; the
-# pre-update copy where pre-update/ lives; a staged copy for a rollback next to the
-# database. Paths on the same filesystem add up.
+# Processes of the build user: none may outlive a build, since root works on what it left.
+# (The non-root test mode builds as the invoking user and skips this.)
+build_user_procs() { [[ -z "$NON_ROOT_TEST" ]] && pgrep -u "$BUILD_USER" >/dev/null 2>&1; }
+stop_build_user() { # SIGKILL every process of the build user; 1 when one survives
+  for _ in $(seq 1 50); do
+    build_user_procs || return 0
+    pkill -KILL -u "$BUILD_USER" 2>/dev/null || true
+    sleep 0.2
+  done
+  ! build_user_procs
+}
+if [[ "$DRY_RUN" == 0 ]]; then
+  # Leftovers of an interrupted build, and a stale copy of the target (neither current nor
+  # previous): removed before the disk check, which would count them.
+  stop_build_user || preflight_fail build-user "processes of $BUILD_USER survive SIGKILL"
+  for d in "$RELEASES"/*.tmp "$RELEASES"/.build-*; do
+    if [[ -e "$d" || -L "$d" ]]; then
+      log "removing leftover $d"
+      rm -rf -- "$d"
+    fi
+  done
+  if [[ -e "$RELEASES/$TO" || -L "$RELEASES/$TO" ]]; then
+    log "removing stale $RELEASES/$TO (neither current nor previous); it is rebuilt from the tag"
+    rm -rf -- "${RELEASES:?}/$TO"
+  fi
+fi
+
+# Free space on each filesystem; paths on the same filesystem add up. Always: the
+# pre-update copy where pre-update/ lives and a staged copy for a rollback next to the
+# database. With $1 = 1 also the release build and npm's cache where releases live.
 declare -A NEED_KB=() DEV_PATH=()
 need_on() { # PATH KB
   local dev
@@ -1151,29 +1376,40 @@ need_on() { # PATH KB
   NEED_KB[$dev]=$((${NEED_KB[$dev]:-0} + $2))
   DEV_PATH[$dev]="${DEV_PATH[$dev]:-$1}"
 }
-release_kb="$(du -sk -- "$RELEASES/$CURRENT_TAG/" | awk '{print $1}')"
-db_kb=0
-for f in "$DB" "$DB-wal"; do
-  if [[ -f "$f" ]]; then db_kb=$((db_kb + ($(stat -c %s -- "$f") + 1023) / 1024)); fi
-done
-need_on "$RELEASES" $((release_kb * 12 / 10 + 262144)) # +20 % and 256 MiB for npm's cache
-if [[ -d "$PRE_DIR" ]]; then need_on "$PRE_DIR" "$db_kb"; else need_on "$SHARED" "$db_kb"; fi
-need_on "$DATA_DIR" "$db_kb"
-space_log=""
-for dev in "${!NEED_KB[@]}"; do
-  p="${DEV_PATH[$dev]}"
-  avail_kb="$(df -Pk -- "$p" | awk 'NR == 2 {print $4}')"
-  space_log+=" ${p}: ${avail_kb} KiB free, need ~${NEED_KB[$dev]};"
-  if ((avail_kb < NEED_KB[$dev])); then
-    preflight_fail disk "not enough disk space on the filesystem of $p: $((avail_kb / 1024)) MiB free, need about $((NEED_KB[$dev] / 1024)) MiB (release build, pre-update copy and rollback staging: 2 x the $((db_kb / 1024)) MiB database)"
+check_space() { # WITH_BUILD; sets SPACE_LOG, and SPACE_REASON on failure
+  local f p dev avail_kb db_kb=0 release_kb
+  NEED_KB=() DEV_PATH=() SPACE_LOG="" SPACE_REASON=""
+  for f in "$DB" "$DB-wal"; do
+    if [[ -f "$f" ]]; then db_kb=$((db_kb + ($(stat -c %s -- "$f") + 1023) / 1024)); fi
+  done
+  if [[ "$1" == 1 ]]; then
+    release_kb="$(du -sk -- "$RELEASES/$CURRENT_TAG/" | awk '{print $1}')"
+    need_on "$RELEASES" $((release_kb * 12 / 10 + 262144)) # +20 % and 256 MiB for npm's cache
   fi
-done
+  if [[ -d "$PRE_DIR" ]]; then need_on "$PRE_DIR" "$db_kb"; else need_on "$SHARED" "$db_kb"; fi
+  need_on "$DATA_DIR" "$db_kb"
+  for dev in "${!NEED_KB[@]}"; do
+    p="${DEV_PATH[$dev]}"
+    avail_kb="$(df -Pk -- "$p" | awk 'NR == 2 {print $4}')"
+    SPACE_LOG+=" ${p}: ${avail_kb} KiB free, need ~${NEED_KB[$dev]};"
+    if ((avail_kb < NEED_KB[$dev])); then
+      SPACE_REASON="not enough disk space on the filesystem of $p: $((avail_kb / 1024)) MiB free, need about $((NEED_KB[$dev] / 1024)) MiB ($([[ "$1" == 1 ]] && echo 'release build, ')pre-update copy and rollback staging: 2 x the $((db_kb / 1024)) MiB database)"
+      return 1
+    fi
+  done
+}
+check_space 1 || preflight_fail disk "$SPACE_REASON"
 if ! systemctl show -p Environment --value "$SERVICE" 2>/dev/null | tr ' ' '\n' | grep -qxF -- "SYNC_PAUSE_FILE=$SYNC_PAUSE_FILE"; then
-  log "WARNING: $SERVICE does not set SYNC_PAUSE_FILE=$SYNC_PAUSE_FILE; syncs accepted by a release that is then rolled back are not restored"
+  log "WARNING: $SERVICE does not set SYNC_PAUSE_FILE=$SYNC_PAUSE_FILE; syncs are not paused during the switch, and syncs accepted by a release that is then rolled back are lost"
+  if [[ "$DRY_RUN" == 0 && "$(cat -- "$STATE_DIR/alerted-sync-pause" 2>/dev/null || true)" != "$TO" ]]; then
+    send "[${ALERT_NAME}] Update to ${TO}: ${SERVICE} does not set SYNC_PAUSE_FILE=${SYNC_PAUSE_FILE}, so syncs are not paused during the switch and syncs accepted by a release that is then rolled back are lost. Add it to the unit (see deploy/price-checker.service.example)." \
+      "Price checker update warning" "warning" "high"
+    printf '%s\n' "$TO" >"$STATE_DIR/alerted-sync-pause" 2>/dev/null || true
+  fi
 fi
 probe
 probe_healthy || preflight_fail unhealthy "the app is not healthy before the update ($(probe_desc))"
-log "preflight ok:${space_log} health ${PROBE_STATUS}"
+log "preflight ok:${SPACE_LOG} health ${PROBE_STATUS}"
 
 if [[ "$DRY_RUN" == 1 ]]; then
   log "would build $TO ($SHA) in $RELEASES/$TO.tmp as $BUILD_USER (npm ci && npm run build, SQLITE_PATH on a throwaway database)"
@@ -1187,6 +1423,7 @@ TMP_REL="$RELEASES/$TO.tmp"
 BUILD_WORK="$RELEASES/.build-$TO" # build user's HOME, npm cache and throwaway database
 build_fail() { # KEY MESSAGE
   log "ERROR: build of $TO failed: $2"
+  stop_build_user || log "WARNING: processes of $BUILD_USER survive SIGKILL"
   rm -rf -- "$TMP_REL" "$BUILD_WORK"
   alert_once "build:$1" "[${ALERT_NAME}] Update to ${TO} failed during build (live app unchanged on ${FROM}): $2. Log: $(log_tail 12)" \
     "Price checker update failed" "warning" "high"
@@ -1194,29 +1431,20 @@ build_fail() { # KEY MESSAGE
 }
 BUILD_GROUP="$(id -gn "$BUILD_USER")"
 install -d -o "$APP_USER" -g "$APP_GROUP" -m 700 -- "$PRE_DIR"
-# Leftovers from an interrupted run, and a stale copy of the target (not current or previous).
-for d in "$RELEASES"/*.tmp "$RELEASES"/.build-*; do
-  if [[ -e "$d" ]]; then
-    log "removing leftover $d"
-    rm -rf -- "$d"
-  fi
-done
-if [[ -e "$RELEASES/$TO" ]]; then
-  log "removing stale $RELEASES/$TO (neither current nor previous); it is rebuilt from the tag"
-  rm -rf -- "${RELEASES:?}/$TO"
-fi
 
 log "building $TO ($SHA) in $TMP_REL as $BUILD_USER"
 install -d -o "$BUILD_USER" -g "$BUILD_GROUP" -m 700 -- "$TMP_REL" "$BUILD_WORK" "$BUILD_WORK/home" "$BUILD_WORK/db"
 # The tree of the verified commit, unpacked by the build user (no .git in the release).
 git --git-dir="$GIT_Q" archive --format=tar "$SHA" | runuser -u "$BUILD_USER" -- tar -x -C "$TMP_REL" -f - ||
   build_fail extract "could not unpack $SHA"
-[[ -f "$TMP_REL/package.json" ]] || build_fail extract "the release has no package.json"
 
 # The build imports the database module, which opens and migrates SQLITE_PATH: point it
 # at a throwaway file. env -i keeps root's environment (and .env values) out of the build.
 # timeout runs the build in its own process group and kills the whole group (npm and
-# every child) on expiry, SIGKILL 60 s after SIGTERM.
+# every child) on expiry, SIGKILL 60 s after SIGTERM. Output goes to a file, not a pipe:
+# a process left behind holding the pipe would keep this run waiting.
+BUILD_OUT="$(mktemp)"
+TMP_ITEMS+=("$BUILD_OUT")
 set +e
 # shellcheck disable=SC2016 # $1 is expanded by the inner sh
 timeout --kill-after=60 "$BUILD_TIMEOUT" \
@@ -1224,34 +1452,65 @@ timeout --kill-after=60 "$BUILD_TIMEOUT" \
   NEXT_TELEMETRY_DISABLED=1 npm_config_cache="$BUILD_WORK/home/.npm" npm_config_update_notifier=false \
   SQLITE_PATH="$BUILD_WORK/db/build.db" \
   sh -c 'cd "$1" && npm ci --no-audit --no-fund && npm run build' build "$TMP_REL" \
-  9>&- 2>&1 | while IFS= read -r l; do log "build: $l"; done
-build_rcs=("${PIPESTATUS[@]}")
+  9>&- >"$BUILD_OUT" 2>&1 </dev/null
+build_rc=$?
 set -e
-build_rc="${build_rcs[0]}"
-rm -rf -- "$BUILD_WORK" # npm cache and throwaway database: never kept
+while IFS= read -r l; do log "build: $l"; done < <(head -c 1048576 -- "$BUILD_OUT")
 case "$build_rc" in
   0) ;;
   124 | 137) build_fail timeout "the build did not finish within ${BUILD_TIMEOUT}s and was killed" ;;
   *) build_fail "exit-$build_rc" "npm ci / npm run build exited with status $build_rc" ;;
 esac
+
+# Before root touches anything the build user made:
+#  1. no build-user process is left: one still running 5 s after the build fails it (it
+#     could swap a path for a symlink under root's feet);
+#  2. the tree is closed: root-owned at the top first (nothing of the build user's can
+#     enter it after that), then all of it, without following links;
+#  3. every path root writes to below is a real file or directory, never a symlink.
+for _ in $(seq 1 25); do
+  build_user_procs || break
+  sleep 0.2
+done
+if build_user_procs; then
+  log "still running as $BUILD_USER: $(pgrep -a -u "$BUILD_USER" | head -n 3 | tr '\n' ';')"
+  build_fail lingering "processes of $BUILD_USER were still running after the build (killed); the build is not used"
+fi
+{ chown_root -h root:root "$TMP_REL" "$BUILD_WORK" && chmod 700 -- "$TMP_REL" "$BUILD_WORK"; } ||
+  build_fail perms "could not close $TMP_REL"
+stop_build_user || build_fail lingering "processes of $BUILD_USER survive SIGKILL"
+rm -rf -- "$BUILD_WORK" # npm cache and throwaway database: never kept
+chown_root -hR "root:$APP_GROUP" "$TMP_REL" || build_fail perms "could not chown $TMP_REL"
+chmod -R u+rwX,g+rX,g-w,o-rwx -- "$TMP_REL" || build_fail perms "could not chmod $TMP_REL"
+real_or_absent() { # PATH d|f: not a symlink; absent, or a directory (d) / regular file (f)
+  [[ ! -L "$1" ]] || return 1
+  [[ ! -e "$1" ]] || [[ "$2" == d && -d "$1" ]] || [[ "$2" == f && -f "$1" ]]
+}
+planted=()
+for p in .next:d .next/cache:d .next/BUILD_ID:f public:d public/kiosk-screensaver.png:f .release-commit:f package.json:f; do
+  real_or_absent "$TMP_REL/${p%:*}" "${p##*:}" || planted+=("${p%:*}")
+done
+((${#planted[@]} == 0)) || build_fail planted "the build left a symlink or the wrong kind of file at ${planted[*]} (paths root writes to)"
+[[ -f "$TMP_REL/package.json" ]] || build_fail extract "the release has no package.json"
 [[ -f "$TMP_REL/.next/BUILD_ID" ]] || build_fail no-build-id "the build produced no .next/BUILD_ID"
 
 # Read-only for the app (root:pricechecker, no write bit), closed to everyone else
 # (including the build user). next start writes only .next/cache (image optimizer).
 rm -rf -- "$TMP_REL/.next/cache"
+install -d -m 750 -- "$TMP_REL/.next/cache" "$TMP_REL/public"
 # Releases before 1.3.0 write the logo into public/: link that to shared/.
-mkdir -p -- "$TMP_REL/public"
-rm -rf -- "$TMP_REL/public/kiosk-screensaver.png"
-ln -sfn -- "$SHARED/public/kiosk-screensaver.png" "$TMP_REL/public/kiosk-screensaver.png"
+rm -f -- "$TMP_REL/public/kiosk-screensaver.png" "$TMP_REL/.release-commit"
+ln -s -- "$SHARED/public/kiosk-screensaver.png" "$TMP_REL/public/kiosk-screensaver.png"
 printf '%s\n' "$SHA" >"$TMP_REL/.release-commit"
-chown_root -R "root:$APP_GROUP" "$TMP_REL" || build_fail perms "could not chown $TMP_REL"
-chmod -R u+rwX,g+rX,g-w,o-rwx -- "$TMP_REL" || build_fail perms "could not chmod $TMP_REL"
-install -d -m 750 -- "$TMP_REL/.next/cache"
+chmod 640 -- "$TMP_REL/.release-commit"
+chown_root -h "root:$APP_GROUP" "$TMP_REL/public" "$TMP_REL/public/kiosk-screensaver.png" "$TMP_REL/.release-commit"
 chown_root "$APP_USER:$APP_GROUP" "$TMP_REL/.next/cache"
 mv -T -- "$TMP_REL" "$RELEASES/$TO" || build_fail rename "could not rename $TMP_REL"
 log "built $RELEASES/$TO"
 
 # --- Switch --------------------------------------------------------------------------
+# The build took a while: the copy and a rollback must still fit.
+check_space 0 || preflight_fail disk-switch "$SPACE_REASON; $RELEASES/$TO is built but was not switched to"
 PRE_COPY="$PRE_DIR/price-checker-$STAMP-$FROM-to-$TO.db"
 update_switch
 
