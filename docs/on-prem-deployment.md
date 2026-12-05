@@ -30,12 +30,14 @@ This guide matches the production layout: **Celigo (cloud)** POSTs to your app�
 
 ## 2. Application environment
 
-Copy [`.env.example`](../.env.example) to `.env` on the server:
+Copy [`.env.example`](../.env.example) to `/opt/pricechecker/shared/.env` on the server (the release layout, see [§10](#10-automatic-updates-and-release-layout); a single-checkout install uses `/opt/pricechecker/.env`):
 
 | Variable | Purpose |
 |----------|--------|
 | `SYNC_API_KEY` | **Required in production.** Strong secret; sync requests must send `x-sync-key` matching it. If unset, a production server rejects every sync with `503`. |
-| `SQLITE_PATH` | Optional override for DB file (default `./data/price-checker.db` under the app directory). |
+| `SQLITE_PATH` | Optional override for DB file (default `./data/price-checker.db` under the app directory). The release-layout unit sets it to `/opt/pricechecker/shared/data/price-checker.db`; leave it out of `.env` there. |
+| `KIOSK_LOGO_PATH` | Where the uploaded kiosk logo is stored (default `./public/kiosk-screensaver.png` under the app directory). The release-layout unit sets it to `/opt/pricechecker/shared/public/kiosk-screensaver.png` so the logo survives updates. |
+| `AUTO_UPDATE` | `on`, `notify` or `off` (default `off`): nightly self-update, see [§10](#10-automatic-updates-and-release-layout). |
 
 ## 3. Proxmox VM (baseline)
 
@@ -71,7 +73,7 @@ Names vary slightly by version; search for **Port forwarding** and **Traffic rul
 
 This guide assumes **IPv4 only**: the VM uses a private **IPv4** address, DNS for the public hostname is an **A** record, and **WAN port forwarding** targets that IPv4. Do not publish an **AAAA** record unless you intentionally deploy IPv6 end-to-end.
 
-### Automatic updates
+### OS security updates
 
 - On Debian/Ubuntu, enable `unattended-upgrades` so security patches apply without manual `apt upgrade`. 
 
@@ -147,6 +149,7 @@ UFW ships on Ubuntu; on Debian install if needed: `sudo apt install ufw`.
 
 - Run the app as a **non-root** user under **systemd** (see [deploy/price-checker.service.example](../deploy/price-checker.service.example)).
 - **Backup** the SQLite file on a schedule: see [§9](#9-monitoring-alerts-and-backups) for the nightly backup timer and the restore procedure.
+- Releases, shared state and automatic updates: [§10](#10-automatic-updates-and-release-layout).
 
 ### Admin UI (`/admin`)
 
@@ -157,9 +160,9 @@ The admin panel requires a username and password (manage accounts at `/admin/use
 - Example reverse proxy: [deploy/nginx-price-checker.conf.example](../deploy/nginx-price-checker.conf.example) (Let’s Encrypt paths—run `certbot` for your public hostname).
 - Example service unit: [deploy/price-checker.service.example](../deploy/price-checker.service.example)
 
-After `npm run build`, run `npm run start` (or the systemd unit) so Node listens on **3100**; nginx proxies `https://…/api/sync/products` to `http://127.0.0.1:3100`.
+The unit runs `npm run start` in `/opt/pricechecker/current` so Node listens on **3100**; nginx proxies `https://…/api/sync/products` to `http://127.0.0.1:3100`.
 
-**Upgrades:** stop the app (`systemctl stop price-checker`) before `npm ci && npm run build`, and start it again afterwards, as the restore procedure in [§9](#restore) does. `next build` loads the database module in parallel workers, and the first start after an upgrade may run migrations that build indexes over the large `api_activity` table. With the old app still writing, they compete for the write lock. The app waits up to 30 s for a lock (`busy_timeout`); a longer wait fails with `SQLITE_BUSY`. Back up the database first (`scripts/backup-db.sh`).
+**Upgrades:** with the release layout, `scripts/auto-update.sh` builds each release next to the running one and switches over; see [§10](#10-automatic-updates-and-release-layout), including [manual deploys](#deploy-or-pin-a-version-by-hand). Never run `npm run build` in `/opt/pricechecker/current` (or in a single checkout) while the app runs, unless `SQLITE_PATH` points at a throwaway file: `next build` loads the database module in parallel workers, so it opens and migrates whatever `SQLITE_PATH` points at, and the first start after an upgrade may run migrations that build indexes over the large `api_activity` table. With the old app still writing, they compete for the write lock. The app waits up to 30 s for a lock (`busy_timeout`); a longer wait fails with `SQLITE_BUSY`.
 
 ## 7. Verification checklist
 
@@ -217,7 +220,7 @@ sudo systemctl enable --now price-checker-health-alert.timer
 journalctl -u price-checker-health-alert -n 20      # one line per run
 ```
 
-Configure in `/opt/pricechecker/.env`:
+Configure in `/opt/pricechecker/shared/.env`:
 
 | Variable | Meaning |
 |----------|---------|
@@ -227,8 +230,9 @@ Configure in `/opt/pricechecker/.env`:
 | `ALERT_NAME` | Label at the start of each message (default `price-checker@<hostname>`). |
 | `ALERT_CONFIRM_RUNS` | Consecutive non-ok checks before a degraded/down alert (default `2`; `1` alerts on the first bad check). |
 | `HEALTH_URL` | Defaults to `http://127.0.0.1:3100/api/health`. |
+| `MAINTENANCE_FLAG` | Default `/run/price-checker/maintenance`. While this file is fresh (under `MAINTENANCE_MAX_AGE_MIN`, default 30, minutes old) the script skips its check entirely: no probe, no alert, state unchanged. `scripts/auto-update.sh` and the layout migration write it while they stop the app on purpose; an older flag is ignored, so a crashed updater cannot silence alerts for long. |
 
-The webhook URL and the token are handed to curl as a config on stdin, so neither shows up in the process list (`ps`). Backslashes and double quotes in them are escaped. A value containing a newline or carriage return is refused: the script logs an error and exits 1 without sending.
+The sending code is in `scripts/lib/notify.sh`, shared with `scripts/auto-update.sh`. The webhook URL and the token are handed to curl as a config on stdin, so neither shows up in the process list (`ps`). Backslashes and double quotes in them are escaped. A value containing a newline or carriage return is refused: the script logs an error and exits 1 without sending.
 
 If the webhook POST fails, the script exits 1 (the unit shows failed) and keeps the old status, so the alert is retried 5 minutes later. If the app doesn't answer at all, that counts as `down`.
 
@@ -236,7 +240,7 @@ Test it once: `sudo systemctl start price-checker-health-alert && journalctl -u 
 
 ### Nightly backups
 
-`scripts/backup-db.sh` makes an online copy with `sqlite3 <db> "VACUUM INTO '…'"` (safe while the app is running: it reads one consistent snapshot, writers carry on, and the copy never restarts because of them; the copy is also compacted), checks the copy with `PRAGMA quick_check`, gzips it to `price-checker-YYYYmmdd-HHMMSS.db.gz`, copies `public/kiosk-screensaver.png` next to it if present (a failed logo copy only logs a warning, and retention and rsync still run), and keeps the newest `BACKUP_KEEP` of each. With `BACKUP_REMOTE` set it also rsyncs the newest files off the VM. Any failure exits non-zero, so the timer unit shows **failed** (check with `systemctl list-timers` / `systemctl --failed`, or alert on it).
+`scripts/backup-db.sh` makes an online copy with `sqlite3 <db> "VACUUM INTO '…'"` (safe while the app is running: it reads one consistent snapshot, writers carry on, and the copy never restarts because of them; the copy is also compacted), checks the copy with `PRAGMA quick_check`, gzips it to `price-checker-YYYYmmdd-HHMMSS.db.gz`, copies the kiosk logo (`KIOSK_LOGO_PATH`) next to it if present (a failed logo copy only logs a warning, and retention and rsync still run), and keeps the newest `BACKUP_KEEP` of each. With `BACKUP_REMOTE` set it also rsyncs the newest files off the VM. Any failure exits non-zero, so the timer unit shows **failed** (check with `systemctl list-timers` / `systemctl --failed`, or alert on it). The example unit runs it under `flock` on `/opt/pricechecker/shared/deploy.lock`, the lock `scripts/auto-update.sh` holds, so a backup waits for a running update (up to 45 minutes) instead of overlapping it.
 
 ```bash
 sudo apt install sqlite3 rsync
@@ -253,20 +257,23 @@ ls -lh /var/lib/price-checker-backups/
 |----------|---------|---------|
 | `BACKUP_DIR` | `/var/lib/price-checker-backups` (from the unit; `<app>/backups` when run by hand) | Where backups go. |
 | `BACKUP_KEEP` | `14` | Backups to keep locally. |
-| `BACKUP_REMOTE` | unset | rsync destination such as `backup@nas:/srv/backups/price-checker`. Uses ssh in batch mode: create a key for the service user (`sudo -u pricechecker ssh-keygen -t ed25519`, file under `/opt/pricechecker/.ssh/`), authorize it on the target, and connect once by hand (`sudo -u pricechecker ssh backup@nas true`) to accept the host key. Old files on the remote are not pruned; rotate them there. |
-| `SQLITE_PATH` | `<app>/data/price-checker.db` | Same variable the app uses. |
+| `BACKUP_REMOTE` | unset | rsync destination such as `backup@nas:/srv/backups/price-checker`. Uses ssh in batch mode: create a key for the service user (`sudo install -d -o pricechecker -g pricechecker -m 700 /opt/pricechecker/.ssh` if it does not exist, then `sudo -u pricechecker ssh-keygen -t ed25519`, file under `/opt/pricechecker/.ssh/`), authorize it on the target, and connect once by hand (`sudo -u pricechecker ssh backup@nas true`) to accept the host key. Old files on the remote are not pruned; rotate them there. |
+| `SQLITE_PATH` | `<app>/data/price-checker.db` (the example unit sets `/opt/pricechecker/shared/data/price-checker.db`) | Same variable the app uses. |
+| `KIOSK_LOGO_PATH` | `<app>/public/kiosk-screensaver.png` (the example unit sets `/opt/pricechecker/shared/public/kiosk-screensaver.png`) | Same variable the app uses. |
 
-Disk: a copy needs about the size of the database (≈550 MB) of free space while it is compressed. A gzipped copy is usually much smaller, and 14 are kept. A backup of a database that size takes tens of seconds and runs at idle I/O priority. The example unit stops a backup that is still running after 30 minutes (`TimeoutStartSec=30min`, e.g. a stalled rsync), and the unit then shows failed.
+Disk: a copy needs about the size of the database (≈550 MB) of free space while it is compressed. A gzipped copy is usually much smaller, and 14 are kept. A backup of a database that size takes tens of seconds and runs at idle I/O priority. The example unit stops a backup that has not finished 75 minutes after it started, including up to 45 minutes waiting for a running update (`TimeoutStartSec=75min`, e.g. a stalled rsync), and the unit then shows failed.
 
 ### Restore
 
-Run the whole procedure in one root shell, so the variables carry from step to step. The backup holds the admin password hashes, so every copy stays private (`umask 077`, a `mktemp -d` work directory, never a fixed `/tmp` path).
+Run the whole procedure in one root shell, so the variables carry from step to step. The backup holds the admin password hashes, so every copy stays private (`umask 077`, a `mktemp -d` work directory, never a fixed `/tmp` path). The paths are for the release layout ([§10](#10-automatic-updates-and-release-layout)); on a single checkout use `DATA=/opt/pricechecker/data` and skip the lock.
 
 ```bash
 sudo -i
 umask 077
 BACKUP=/var/lib/price-checker-backups/price-checker-YYYYmmdd-HHMMSS.db.gz   # the one to restore
-DATA=/opt/pricechecker/data
+DATA=/opt/pricechecker/shared/data
+# Hold the deploy lock for as long as this shell is open, so no automatic update starts mid-restore.
+exec 9>>/opt/pricechecker/shared/deploy.lock && flock -w 600 9 && echo "OK: lock held"
 ```
 
 1. Stop the app so nothing writes during the swap. Celigo retries failed calls; anything synced after the backup time must be re-sent (step 5).
@@ -320,22 +327,22 @@ DATA=/opt/pricechecker/data
    Optionally restore the kiosk logo from the same night (only after the step above printed `OK:`):
 
    ```bash
-   install -o pricechecker -g pricechecker -m 644 /var/lib/price-checker-backups/kiosk-screensaver-YYYYmmdd-HHMMSS.png /opt/pricechecker/public/kiosk-screensaver.png
+   install -o pricechecker -g pricechecker -m 644 /var/lib/price-checker-backups/kiosk-screensaver-YYYYmmdd-HHMMSS.png /opt/pricechecker/shared/public/kiosk-screensaver.png
    ```
 
    The app switches the restored file back to WAL mode on open and runs any pending migrations.
 
-5. Catch up on changes since the backup: re-run the Celigo flow for the gap (or a full export), or import a full NetSuite CSV on `/admin/upload` (9 MB upload limit; a full catalog export of about 41k items measured about 5.4 MB). Then run the NetSuite compare on `/admin/data-quality/compare` to confirm nothing is missing. Once you're satisfied, remove the work copy and the rollback directory: `rm -rf -- "$WORK" "$ROLLBACK"`.
+5. Catch up on changes since the backup: re-run the Celigo flow for the gap (or a full export), or import a full NetSuite CSV on `/admin/upload` (9 MB upload limit; a full catalog export of about 41k items measured about 5.4 MB). Then run the NetSuite compare on `/admin/data-quality/compare` to confirm nothing is missing. Once you're satisfied, remove the work copy and the rollback directory: `rm -rf -- "$WORK" "$ROLLBACK"`, and close the root shell (`exit`) to release the deploy lock.
 
 #### Undo an aborted step 3
 
 If step 3 printed ABORT, some live files moved and at least one did not. The files still in `$DATA` are part of the live database (a `-wal` there can hold committed data). **Do not delete anything.** The block below moves back only what moved, never overwrites, and starts the app only if every original file is back; otherwise it stops and leaves the app stopped for you to resolve by hand. After starting the app it checks health and prints `OK:` only for HTTP 200 with status `ok` or `degraded`; otherwise it prints `STOP: health check failed` and exits non-zero, leaving the app running for you to inspect.
 
 ```bash
-DATA=/opt/pricechecker/data
+DATA=/opt/pricechecker/shared/data
 # Same shell as step 3: $ROLLBACK is already set and is kept. New shell: set it from
-#   ls -d /opt/pricechecker/data/pre-restore-*
-ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
+#   ls -d /opt/pricechecker/shared/data/pre-restore-*
+ROLLBACK="${ROLLBACK:-/opt/pricechecker/shared/data/pre-restore-...}"
 (
   set -euo pipefail
   : "${DATA:?}" "${ROLLBACK:?}"
@@ -368,12 +375,12 @@ ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
 
 #### Roll back after a completed restore
 
-Use this only after step 4 installed the restored file, to return to the database as it was before the restore. In a new shell, find the rollback directory with `ls -d /opt/pricechecker/data/pre-restore-*`. The block sets the restored files aside (never deletes them), moves every original back, and starts the app only if all of that succeeded. On any failure it stops with the app stopped, so SQLite never opens a database beside the wrong `-wal`. After the start it checks health the same way as restore step 4 and prints `OK:` only for HTTP 200 with status `ok` or `degraded`; otherwise `STOP: health check failed`, with the app left running for you to inspect.
+Use this only after step 4 installed the restored file, to return to the database as it was before the restore. In a new shell, find the rollback directory with `ls -d /opt/pricechecker/shared/data/pre-restore-*`. The block sets the restored files aside (never deletes them), moves every original back, and starts the app only if all of that succeeded. On any failure it stops with the app stopped, so SQLite never opens a database beside the wrong `-wal`. After the start it checks health the same way as restore step 4 and prints `OK:` only for HTTP 200 with status `ok` or `degraded`; otherwise `STOP: health check failed`, with the app left running for you to inspect.
 
 ```bash
-DATA=/opt/pricechecker/data
-# Kept if already set in this shell; otherwise set it from: ls -d /opt/pricechecker/data/pre-restore-*
-ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
+DATA=/opt/pricechecker/shared/data
+# Kept if already set in this shell; otherwise set it from: ls -d /opt/pricechecker/shared/data/pre-restore-*
+ROLLBACK="${ROLLBACK:-/opt/pricechecker/shared/data/pre-restore-...}"
 (
   set -euo pipefail
   : "${DATA:?}" "${ROLLBACK:?}"
@@ -414,3 +421,147 @@ ROLLBACK="${ROLLBACK:-/opt/pricechecker/data/pre-restore-...}"
   echo "OK: rolled back; app started; health status: $S"
 )
 ```
+
+## 10. Automatic updates and release layout
+
+From 1.3.0 the VM keeps every release in its own directory and updates itself every night. `scripts/auto-update.sh` builds the newest release tag next to the running one, switches over in about a minute at 03:30, checks health, and switches back (database included) if the new release is not healthy.
+
+### Layout
+
+```text
+/opt/pricechecker/                    root:root 755 (also the pricechecker user's home)
+  current -> releases/v1.3.0          the release the service runs
+  previous -> releases/v1.2.1         the release before it (the rollback target)
+  releases/<tag>/                     checkout + node_modules + build, owned by pricechecker
+  shared/                             root:root 755: state that survives updates
+    .env                              settings, root:pricechecker 640
+    data/price-checker.db             SQLite database (+ -wal/-shm), pricechecker
+    public/kiosk-screensaver.png      uploaded kiosk logo (KIOSK_LOGO_PATH), pricechecker
+    pre-update/                       database copies taken just before each update (newest 3)
+    home/                             HOME for builds (npm cache)
+    deploy.lock                       flock: updates, backups and manual deploys never overlap
+  repo.git/                           root-owned mirror of GitHub (main + tags) the releases come from
+  bin/                                root-owned copies of auto-update.sh, health-alert.sh,
+                                      backup-db.sh and lib/notify.sh, refreshed by each update
+  .ssh/                               pricechecker's ssh keys (BACKUP_REMOTE)
+/var/lib/price-checker-update/        updater state (root): failed-tags, logs/run-*.log
+/run/price-checker/maintenance        exists only while an update or migration has the app stopped
+```
+
+The updater runs as root but executes only root-owned code (`bin/`, the `repo.git` mirror); everything that touches the app's files (builds, the database, the logo) runs as `pricechecker`. Each release has `public/kiosk-screensaver.png` linked to `shared/public/` so releases before 1.3.0, which write the logo there, keep working; 1.3.0 reads and writes `KIOSK_LOGO_PATH` and serves the logo at `/api/kiosk-logo`.
+
+### One-time migration from a single checkout
+
+`scripts/migrate-to-release-layout.sh` converts the existing install (`/opt/pricechecker` as a git checkout on a release tag). It refuses to start if anything is unexpected (not on a tag, local changes to tracked files, the unit runs from somewhere else, `.env` sets `SQLITE_PATH` or `KIOSK_LOGO_PATH`, too little disk, the app unhealthy, a backup running). It builds the first release from the tag the checkout is on while the app keeps running, then stops the app, **copies** the database (`-wal`/`-shm` included), `.env`, the logo and `.ssh` into the new layout, renames the old checkout to `/opt/pricechecker.pre-release-<stamp>` (never deleted), adds systemd drop-ins (`/etc/systemd/system/<unit>.service.d/10-release-layout.conf`) that point `price-checker`, `price-checker-backup` and `price-checker-health-alert` at the new paths, starts the app and checks health. If the health check fails it undoes the switch by itself and restarts the old checkout. Downtime is the database copy plus one start. Running it again on a converted install only re-checks it.
+
+On the VM:
+
+```bash
+# 1. Get the release that ships the scripts, outside /opt/pricechecker.
+sudo git clone --depth 1 --branch v1.3.0 https://github.com/<owner>/<repo>.git /root/price-checker-v1.3.0
+# 2. Check (changes nothing). Fix whatever it refuses, then run it for real.
+sudo /root/price-checker-v1.3.0/scripts/migrate-to-release-layout.sh --dry-run
+sudo /root/price-checker-v1.3.0/scripts/migrate-to-release-layout.sh
+# 3. Turn on automatic updates and install the timer.
+echo 'AUTO_UPDATE=on' | sudo tee -a /opt/pricechecker/shared/.env
+sudo cp /root/price-checker-v1.3.0/deploy/price-checker-auto-update.service.example /etc/systemd/system/price-checker-auto-update.service
+sudo cp /root/price-checker-v1.3.0/deploy/price-checker-auto-update.timer.example   /etc/systemd/system/price-checker-auto-update.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now price-checker-auto-update.timer
+# 4. The first release is the tag the checkout was on; update to the newest one now
+#    (or let the timer do it tonight).
+sudo /opt/pricechecker/bin/auto-update.sh --dry-run
+sudo systemctl start price-checker-auto-update; journalctl -u price-checker-auto-update -n 50 --no-pager
+# 5. Once you are happy (a few days): remove the old checkout and the clone.
+#    sudo rm -rf /opt/pricechecker.pre-release-<stamp> /root/price-checker-v1.3.0
+```
+
+The repository URL comes from the checkout's `origin` remote and must be readable by root without a key (an `https://` URL); set `REPO_URL=https://github.com/<owner>/<repo>.git` in front of the command otherwise. The migration prints an undo recipe at the end; in short (as root):
+
+```bash
+systemctl disable --now price-checker-auto-update.timer
+systemctl stop price-checker
+rm -f /etc/systemd/system/price-checker{,-backup,-health-alert}.service.d/10-release-layout.conf
+systemctl daemon-reload
+mv /opt/pricechecker /opt/pricechecker.release-layout-$(date +%Y%m%d-%H%M%S)
+mv /opt/pricechecker.pre-release-<stamp> /opt/pricechecker
+systemctl start price-checker
+```
+
+The old checkout holds the database as it was at the migration. To keep changes made since, move its `data/price-checker.db*` aside and copy `shared/data/price-checker.db*` from the renamed layout over before starting.
+
+**Fresh install** (no existing checkout): install the single-checkout way first (clone a release tag to `/opt/pricechecker`, `npm ci && npm run build`, `.env`, and a unit with `WorkingDirectory=/opt/pricechecker` and `ExecStart=/usr/bin/npm run start --prefix /opt/pricechecker`), then run the migration as above, and install the backup and health-alert units from `deploy/` afterwards (the examples use the release layout). `deploy/price-checker.service.example` shows the app unit the migration ends up with: it leaves your unit in place and adds a drop-in with the same settings.
+
+### How an automatic update works
+
+`price-checker-auto-update.timer` starts `/opt/pricechecker/bin/auto-update.sh` at 03:30 plus up to 10 minutes, an hour after the backup (02:30 plus up to 15). A missed run (VM off) is not made up at boot. The backup and the updater also take the same lock (`shared/deploy.lock`), so whichever starts second waits.
+
+1. Read `AUTO_UPDATE` from `shared/.env` (`off` when unset: nothing happens). Take the lock.
+2. Fetch `main` and the tags into `repo.git`. Pick the highest **stable** tag `vX.Y.Z` above the running release (pre-release tags such as `v1.4.0-rc.1` are ignored), at most `AUTO_UPDATE_PIN`, skipping tags that were rolled back before. Nothing newer: log "up to date" and stop. A tag that is not on `main` is refused.
+3. `AUTO_UPDATE=notify`: send "vX.Y.Z available" once per tag, and stop.
+4. Preflight: required tools, free disk for a release plus a database copy, and a healthy app (HTTP 200, `ok` or `degraded`). Otherwise notify "not started" and stop.
+5. Build: clone the tag into `releases/<tag>.tmp`, run `npm ci && npm run build` as `pricechecker` with a clean environment and `SQLITE_PATH` on a throwaway database (the build opens and migrates whatever it points at), and rename to `releases/<tag>` only if that succeeded. A failed build is deleted and notified; the running app is never touched. It is tried again the next night.
+6. Switch: write the maintenance flag (`health-alert.sh` then skips its checks), stop the app, copy the database with `VACUUM INTO` to `shared/pre-update/` and `quick_check` it, repoint `current` atomically, start the app (it runs any migrations on first start).
+7. Verify: poll `/api/health` for up to 3 minutes. Success needs HTTP 200, status `ok` or `degraded`, and the version the release reports (`version` in the health answer, from 1.3.0) equal to the tag. Then `previous` points at the old release, the ops scripts in `bin/` are refreshed from the new tag, and "Updated vA → vB" is sent.
+8. Roll back on failure: stop the app, point `current` back, move the failed version's `price-checker.db`, `-wal` and `-shm` into `shared/data/failed-update-<stamp>-<tag>/` (never deleted), restore the pre-update copy, start and verify again. The tag goes into `/var/lib/price-checker-update/failed-tags` so later runs skip it. If the old release is not healthy either, an **urgent** "rollback FAILED" alert is sent and the flag removed, so `health-alert.sh` keeps reporting; the rest is left for a human.
+9. Keep 3 releases (always `current` and `previous`) and the newest 3 pre-update copies; delete older ones.
+
+Downtime per update is the database copy (tens of seconds for a database of about 550 MB) plus one app start. Because the copy is taken with the app stopped, a rollback loses nothing.
+
+### Settings
+
+In `/opt/pricechecker/shared/.env`. The script reads only these keys from the file and never executes it; the same variable in the environment wins.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `AUTO_UPDATE` | `off` | `on`: update automatically. `notify`: only send "vX.Y.Z available". `off`: do nothing. |
+| `AUTO_UPDATE_PIN` | unset | `vX.Y.Z`: never update past this tag. |
+| `ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_FORMAT`, `ALERT_AUTH_TOKEN`, `ALERT_NAME` | | Same as the health alerts ([§9](#alerts-on-status-changes)), same sending code (`scripts/lib/notify.sh`). Without a URL the messages are only logged. |
+| `HEALTH_URL` | `http://127.0.0.1:3100/api/health` | Health endpoint to verify. |
+
+Messages: "Updated vA → vB"; "Update to vB failed during build (live app unchanged …)"; "Update to vB failed health check, rolled back to vA: <reason> … <log tail>"; "URGENT: update to vB failed … and the rollback to vA failed …" (ntfy priority urgent); "vB available" (notify mode); "Update to vB not started: <reason>"; "Auto-update could not check for new releases" (fetch failed).
+
+### Logs and status
+
+```bash
+systemctl list-timers price-checker-auto-update.timer      # next run
+journalctl -u price-checker-auto-update -n 100 --no-pager   # last runs (build output prefixed "build:")
+sudo ls /var/lib/price-checker-update/logs/                 # one file per run, newest 30 kept
+sudo cat /var/lib/price-checker-update/failed-tags          # tags that were rolled back
+readlink /opt/pricechecker/current /opt/pricechecker/previous
+sudo /opt/pricechecker/bin/auto-update.sh --dry-run          # what the next run would do; changes nothing
+```
+
+The unit exits 0 when it updated or had nothing to do, 1 when an update failed (the app was left on, or put back on, the old release) and 2 when the rollback failed too.
+
+### Pause, update now
+
+- **Pause:** set `AUTO_UPDATE=off` (or `notify`) in `shared/.env`; it applies from the next run. Or stop the timer: `sudo systemctl disable --now price-checker-auto-update.timer`.
+- **Update now:** `sudo systemctl start price-checker-auto-update` (follows `AUTO_UPDATE`). With updates paused: `sudo AUTO_UPDATE=on /opt/pricechecker/bin/auto-update.sh`.
+- **Retry a tag that was rolled back:** fix the cause, then `sudo AUTO_UPDATE=on /opt/pricechecker/bin/auto-update.sh --retry-failed`, or delete its line from `/var/lib/price-checker-update/failed-tags` and let the timer retry. A newer tag is tried anyway.
+
+### Deploy or pin a version by hand
+
+- **Pin:** `AUTO_UPDATE_PIN=v1.3.0` in `shared/.env` keeps the VM at most on v1.3.0 (it still updates up to it).
+- **Deploy one specific newer tag now:** `sudo AUTO_UPDATE=on AUTO_UPDATE_PIN=v1.3.0 /opt/pricechecker/bin/auto-update.sh`. This is the manual deploy: same build, backup, health check and rollback as the nightly run. Don't build by hand in `releases/`.
+- The updater only moves forward; going back is a rollback (below).
+
+### Roll back by hand
+
+```bash
+sudo /opt/pricechecker/bin/auto-update.sh --rollback
+```
+
+It takes the lock, stops the app, points `current` at `previous` (and `previous` at the abandoned release), starts the app and checks health, and records the abandoned tag in `failed-tags` so the nightly run doesn't install it again. **It does not restore the database:** the older release runs on the database as the newer one migrated it, which works for this app's additive migrations. If the newer release damaged data, restore its pre-update copy as well, with the [Restore](#restore) procedure: in step 2 use `cp /opt/pricechecker/shared/pre-update/price-checker-<stamp>-<old>-to-<new>.db "$WORK/restore.db"` instead of the `gunzip` line. Changes since the update are then lost; catch up as in step 5.
+
+To go back further than `previous`, as root: `systemctl stop price-checker`, `ln -sfn releases/vX.Y.Z /opt/pricechecker/current.new && mv -T /opt/pricechecker/current.new /opt/pricechecker/current`, `systemctl start price-checker`, then set `AUTO_UPDATE_PIN=vX.Y.Z` (or `AUTO_UPDATE=off`) so the next night doesn't move it forward again.
+
+### Releasing (maintainers)
+
+**A tag `vX.Y.Z` on `main` ships to every VM with `AUTO_UPDATE=on` that night.** So:
+
+1. Bump the version in `package.json`, the root of `package-lock.json` and `APP_VERSION` in `src/lib/version.ts`, and add the `CHANGELOG.md` section. The updater checks that `/api/health` reports the tag's version after the switch; a release that still reports the old one is rolled back.
+2. Merge to `main`, then tag the merge commit and push the tag: `git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`.
+3. Only stable `vX.Y.Z` tags reachable from `main` are deployed. Use a pre-release tag (`vX.Y.Z-rc.1`) for anything that should not ship. Never move or delete a released tag.
+4. Releases must build with `npm ci && npm run build` and start with `npm run start`, with no `.env` at build time. Migrations must run on start and keep the previous release working on the migrated database (additive changes), because a manual `--rollback` keeps it.
+5. Changes to `scripts/auto-update.sh`, `health-alert.sh`, `backup-db.sh` or `lib/notify.sh` reach the VM's `bin/` after the first successful update to that tag, and run from the following night.
