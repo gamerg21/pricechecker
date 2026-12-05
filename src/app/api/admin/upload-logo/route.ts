@@ -8,6 +8,7 @@ import {
   type AdminContext,
 } from "@/lib/admin-audit";
 import { setKioskScreensaverImageUploadedAt } from "@/lib/app-settings-repository";
+import { getKioskLogoPath, imageContentType, KIOSK_LOGO_URL } from "@/lib/kiosk-logo";
 
 const ROUTE = "/api/admin/upload-logo";
 const MAX_FILE_SIZE = 5 * 1024 * 1024;
@@ -19,11 +20,7 @@ const ALLOWED_TYPES = new Set([
 
 /** PNG, JPEG, or WEBP by magic bytes. */
 function isRasterImage(b: Uint8Array): boolean {
-  const ascii = (from: number, to: number) => String.fromCharCode(...b.subarray(from, to));
-  const png = b.length > 8 && b[0] === 0x89 && ascii(1, 4) === "PNG";
-  const jpeg = b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
-  const webp = b.length > 12 && ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP";
-  return png || jpeg || webp;
+  return imageContentType(b) !== null;
 }
 
 function logUpload(
@@ -85,10 +82,12 @@ export async function POST(request: Request) {
   }
 
   try {
-    const publicDir = path.join(process.cwd(), "public");
-    const destination = path.join(publicDir, "kiosk-screensaver.png");
+    // KIOSK_LOGO_PATH (release installs keep it in shared/), else public/ as before.
+    // writeFile follows a symlink at that path, so a release's
+    // public/kiosk-screensaver.png -> shared/... link is written through.
+    const destination = getKioskLogoPath();
 
-    await mkdir(publicDir, { recursive: true });
+    await mkdir(path.dirname(destination), { recursive: true });
     await writeFile(destination, bytes);
   } catch (error) {
     const message = error instanceof Error ? error.message : "write failed";
@@ -111,7 +110,7 @@ export async function POST(request: Request) {
   return NextResponse.json({
     success: true,
     fileName: file.name,
-    assetPath: "/kiosk-screensaver.png",
+    assetPath: KIOSK_LOGO_URL,
     uploadedAt,
   });
 }

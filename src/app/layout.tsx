@@ -1,9 +1,8 @@
 import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { AppVersionFooter } from "@/components/app-version-footer";
+import { APP_VERSION } from "@/lib/version";
 import "./globals.css";
-
-const APP_VERSION = "1.2.1";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
