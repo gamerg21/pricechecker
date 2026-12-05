@@ -1,0 +1,32 @@
+# Example: nightly automatic update (scripts/auto-update.sh).
+# Install as /etc/systemd/system/price-checker-auto-update.service together with
+# price-checker-auto-update.timer.example (as .timer). Needs the release-directory
+# layout (scripts/migrate-to-release-layout.sh) and sqlite3, git, curl, flock.
+#
+# Runs as root: it stops/starts the app and switches releases. Builds and database
+# work run as the app user (runuser). The script runs from the root-owned copy in
+# /opt/pricechecker/bin, which each successful update refreshes from the new tag.
+#
+# Settings: AUTO_UPDATE=on|notify|off (default off) and the ALERT_* values, read from
+# /opt/pricechecker/shared/.env by the script itself.
+#
+# sudo systemctl daemon-reload
+# sudo systemctl enable --now price-checker-auto-update.timer
+# Update now:   sudo systemctl start price-checker-auto-update
+# Logs:         journalctl -u price-checker-auto-update
+# Dry run:      sudo /opt/pricechecker/bin/auto-update.sh --dry-run
+
+[Unit]
+Description=Price Checker automatic update
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/pricechecker/bin/auto-update.sh
+# Keeps failed-tags, the notify-mode marker and run logs in /var/lib/price-checker-update.
+StateDirectory=price-checker-update
+StateDirectoryMode=0700
+# Lock wait (up to 30 min) + build + switch + health checks, with room to spare.
+TimeoutStartSec=2h
+Nice=5

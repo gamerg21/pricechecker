@@ -1,0 +1,17 @@
+# Example: run the automatic update nightly at 03:30, after the 02:30 backup window.
+# Install as /etc/systemd/system/price-checker-auto-update.timer
+# The backup and the update also share a lock (shared/deploy.lock), so they never overlap.
+
+[Unit]
+Description=Nightly Price Checker automatic update
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=10min
+# No catch-up run at boot: a VM that was off at 03:30 updates the next night, not
+# during opening hours.
+Persistent=false
+Unit=price-checker-auto-update.service
+
+[Install]
+WantedBy=timers.target
