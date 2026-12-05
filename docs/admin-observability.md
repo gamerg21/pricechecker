@@ -94,6 +94,8 @@ On first start, `src/lib/db.ts`:
 
 Measured on a 528 MB copy with 1.6 M rows: about 4 s on a laptop SSD. Expect longer on the VM; the first request after deploy waits for it. `next build` also loads the DB module, so point `SQLITE_PATH` at the real DB only where you intend the migration to run.
 
+Stop the app during the build and the first start after an upgrade (see [on-prem-deployment.md](on-prem-deployment.md#6-nginx-and-systemd)). The database is opened with a 30 s `busy_timeout`, set before any migration runs, so parallel `next build` workers or a briefly overlapping writer wait for the lock instead of failing at once. An index build that holds the lock for longer than that still fails the other side with `SQLITE_BUSY`.
+
 After the upgrade, the first prune will work through the backlog older than the retention window over a few hours (about 1.3 M rows took ~85 s of total prune time in testing, spread over ~300 short runs).
 
 Existing products have `created_at_ts = NULL`, so "new products (7d)" counts only products first seen after the upgrade.

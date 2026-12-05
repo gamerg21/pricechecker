@@ -159,6 +159,8 @@ The admin panel requires a username and password (manage accounts at `/admin/use
 
 After `npm run build`, run `npm run start` (or the systemd unit) so Node listens on **3100**; nginx proxies `https://…/api/sync/products` to `http://127.0.0.1:3100`.
 
+**Upgrades:** stop the app (`systemctl stop price-checker`) before `npm ci && npm run build`, and start it again afterwards, as the restore procedure in [§9](#restore) does. `next build` loads the database module in parallel workers, and the first start after an upgrade may run migrations that build indexes over the large `api_activity` table. With the old app still writing, they compete for the write lock. The app waits up to 30 s for a lock (`busy_timeout`); a longer wait fails with `SQLITE_BUSY`. Back up the database first (`scripts/backup-db.sh`).
+
 ## 7. Verification checklist
 
 1. **LAN:** `curl -I http://<VM-IP>:3100` — expect HTTP 200 from Next.js.

@@ -9,6 +9,12 @@ fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
 const db = new Database(dbPath);
 
+// Wait up to 30 s for a lock (better-sqlite3's default is 5 s). Set before any
+// migration: the startup migrations below can build indexes over api_activity, and
+// parallel `next build` workers or a running app writing at the same time would
+// otherwise hit SQLITE_BUSY while this module initializes.
+db.pragma("busy_timeout = 30000");
+
 db.pragma("journal_mode = WAL");
 db.pragma("foreign_keys = ON");
 
