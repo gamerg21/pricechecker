@@ -1,11 +1,16 @@
-# Example systemd unit — install as /etc/systemd/system/price-checker.service
-# Adjust User, paths, and EnvironmentFile to match your server.
+# Example systemd unit for the release-directory layout (1.3.0+); install as
+# /etc/systemd/system/price-checker.service. Adjust User and paths to your server.
 #
-# Setup:
-#   sudo useradd -r -s /usr/sbin/nologin -d /opt/pricechecker pricechecker
-#   sudo mkdir -p /opt/pricechecker && sudo chown pricechecker:pricechecker /opt/pricechecker
-#   # deploy app (git clone + npm ci + npm run build), place .env with SYNC_API_KEY
-#   sudo -u pricechecker bash -c 'cd /opt/pricechecker && npm ci && npm run build'
+#   /opt/pricechecker/current -> releases/<tag>   the running release (scripts/auto-update.sh
+#                                                switches it; see docs/on-prem-deployment.md)
+#   /opt/pricechecker/shared/.env                 settings (SYNC_API_KEY, AUTH_SECRET, ...)
+#   /opt/pricechecker/shared/data/                SQLite database
+#   /opt/pricechecker/shared/public/              uploaded kiosk logo
+#   /opt/pricechecker/shared/state/               switch journal and sync-pause flag (root)
+#
+# Converting an existing single-checkout install: scripts/migrate-to-release-layout.sh
+# does it and writes a drop-in (price-checker.service.d/10-release-layout.conf) with
+# the same settings as below instead of replacing your unit.
 #
 # sudo systemctl daemon-reload
 # sudo systemctl enable --now price-checker
@@ -19,10 +24,41 @@ Wants=network-online.target
 Type=simple
 User=pricechecker
 Group=pricechecker
-WorkingDirectory=/opt/pricechecker
+# systemd resolves the link when the service starts, so a switch takes effect on restart.
+WorkingDirectory=/opt/pricechecker/current
 Environment=NODE_ENV=production
-EnvironmentFile=-/opt/pricechecker/.env
-ExecStart=/usr/bin/npm run start --prefix /opt/pricechecker
+# State lives outside the releases. A value in .env overrides these (EnvironmentFile wins).
+Environment=SQLITE_PATH=/opt/pricechecker/shared/data/price-checker.db
+Environment=KIOSK_LOGO_PATH=/opt/pricechecker/shared/public/kiosk-screensaver.png
+# While this file exists (scripts/auto-update.sh creates it during a release switch) and is
+# under 30 minutes old, POST /api/sync/products answers 503 + Retry-After and writes nothing.
+# Set both here (or in a drop-in's Environment=), never in .env: scripts/auto-update.sh
+# requires both explicitly in Environment=, and refuses to update while an EnvironmentFile=
+# mentions SYNC_PAUSE_ at all (comments included), or systemctl set-environment or
+# PassEnvironment= would supply one.
+Environment=SYNC_PAUSE_FILE=/opt/pricechecker/shared/state/sync-paused
+Environment=SYNC_PAUSE_JOURNAL=/opt/pricechecker/shared/state/switch-in-progress
+EnvironmentFile=-/opt/pricechecker/shared/.env
+# Start gate (runs as root: "+"). While the release switch journal exists, a start goes
+# through only with the updater's start permit /run/price-checker/updater-start:
+#   - no journal: start;
+#   - the permit names a live process (PID and start time) that has
+#     /opt/pricechecker/bin/auto-update.sh as one exact argument of its command line: the
+#     run that holds the deploy lock and owns the switch (it starts the app; a crash
+#     restart while it verifies a release fails that release);
+#   - the permit is a hold permit and the journal is byte for byte the one it was written
+#     for: the updater stopped deliberately and left the app running (crash restarts);
+#   - otherwise (a boot, a manual start, the updater died mid-switch), or when
+#     shared/state cannot be read: skipped (not failed).
+# /run is empty after a reboot, so a boot never starts a release mid-switch;
+# price-checker-update-resume.service resolves the switch and starts the app itself.
+# scripts/auto-update.sh refuses to update unless this exact gate is in force: run as root
+# ("+"), with its version mark (g=price-checker-start-gate-v2), the journal, the permit,
+# the updater's path and the hold check, as the only ExecCondition= of the unit (drop-ins
+# included). It compares the line byte for byte: keep it on one line, as it is here, and
+# change only the paths.
+ExecCondition=+/bin/sh -c 'g=price-checker-start-gate-v2; s=/opt/pricechecker/shared/state; j=/opt/pricechecker/shared/state/switch-in-progress; p=/run/price-checker/updater-start; u=/opt/pricechecker/bin/auto-update.sh; ls "$$s" >/dev/null 2>&1 || exit 1; [ -e "$$j" ] || [ -L "$$j" ] || exit 0; [ -f "$$p" ] || exit 1; pid=$$(sed -n "s/^PID=//p" "$$p"); st=$$(sed -n "s/^START=//p" "$$p"); case "$$pid" in ""|*[!0-9]*) ;; *) [ -n "$$st" ] && [ "$$(sed -n "s/.*) //p" /proc/$$pid/stat 2>/dev/null | cut -d " " -f 20)" = "$$st" ] && grep -qzxF -- "$$u" /proc/$$pid/cmdline 2>/dev/null && exit 0 ;; esac; h=$$(sed -n "s/^HELD_JOURNAL_SHA256=//p" "$$p"); [ -n "$$h" ] && [ "$$(sha256sum <"$$j" | cut -c 1-64)" = "$$h" ] && exit 0; exit 1'
+ExecStart=/usr/bin/npm run start --prefix /opt/pricechecker/current
 Restart=on-failure
 RestartSec=5
 

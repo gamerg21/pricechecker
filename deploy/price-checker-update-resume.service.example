@@ -1,0 +1,45 @@
+# Example: finish an interrupted release switch at boot (scripts/auto-update.sh --resume).
+# Install as /etc/systemd/system/price-checker-update-resume.service and enable it
+# (scripts/migrate-to-release-layout.sh does both):
+#
+# sudo systemctl daemon-reload
+# sudo systemctl enable price-checker-update-resume
+#
+# A power cut or a reboot in the middle of an update leaves the switch journal
+# shared/state/switch-in-progress behind (and syncs paused while it exists). At boot this
+# unit runs only when that journal exists and resolves it the way the next nightly run
+# would: verify and commit the new release, or roll back (database included, when the new
+# release was never committed). It never fetches or starts a new update, and it works
+# whatever AUTO_UPDATE says (off included). The deploy lock makes it wait for a backup or
+# a manual deploy. Logs: journalctl -u price-checker-update-resume
+#
+# Ordering: while the journal exists the app unit's ExecCondition= skips the boot start of
+# price-checker.service, so this unit starts the app itself once the switch is resolved
+# (systemctl start from inside, allowed by the updater's /run/price-checker/updater-start).
+# It is therefore NOT ordered against price-checker.service: with Before= (or Requires= +
+# Before=) the app's queued boot job would wait for this unit while this unit's
+# `systemctl start price-checker` waits for that job, a deadlock until the timeout; After=
+# is not needed either, the skipped boot start has nothing to wait for. It only needs the
+# network (health checks over 127.0.0.1, alerts).
+
+[Unit]
+Description=Price Checker: finish an interrupted release switch
+ConditionPathExists=/opt/pricechecker/shared/state/switch-in-progress
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=1h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+ExecStart=/opt/pricechecker/bin/auto-update.sh --resume
+# Same state directory as the nightly unit (failed-tags, run logs).
+StateDirectory=price-checker-update
+StateDirectoryMode=0700
+# Lock wait (up to 30 min) + a rollback with health checks.
+TimeoutStartSec=1h
+Restart=on-abnormal
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

@@ -6,14 +6,15 @@
 #      on and the copy never restarts because of them)
 #   2. PRAGMA quick_check on the copy (must print "ok")
 #   3. gzip the copy and verify the archive
-#   4. copy public/kiosk-screensaver.png alongside it, if present (a failure here
-#      only warns: the database backup is what matters)
+#   4. copy the kiosk logo (KIOSK_LOGO_PATH) alongside it, if present (a failure
+#      here only warns: the database backup is what matters)
 #   5. keep the newest BACKUP_KEEP of each
 #   6. optionally rsync the newest files to BACKUP_REMOTE
 #
 # Environment:
 #   APP_DIR        app directory (default: the parent of this script's directory)
 #   SQLITE_PATH    database file (default: $APP_DIR/data/price-checker.db)
+#   KIOSK_LOGO_PATH  uploaded kiosk logo (default: $APP_DIR/public/kiosk-screensaver.png)
 #   BACKUP_DIR     destination directory (default: $APP_DIR/backups)
 #   BACKUP_KEEP    how many backups to keep (default: 14)
 #   BACKUP_REMOTE  optional rsync destination, e.g. backup@nas:/srv/backups/price-checker
@@ -30,7 +31,7 @@ DB="${SQLITE_PATH:-$APP_DIR/data/price-checker.db}"
 BACKUP_DIR="${BACKUP_DIR:-$APP_DIR/backups}"
 BACKUP_KEEP="${BACKUP_KEEP:-14}"
 BACKUP_REMOTE="${BACKUP_REMOTE:-}"
-SCREENSAVER="$APP_DIR/public/kiosk-screensaver.png"
+SCREENSAVER="${KIOSK_LOGO_PATH:-$APP_DIR/public/kiosk-screensaver.png}"
 
 log() { echo "backup-db: $*"; }
 fail() {

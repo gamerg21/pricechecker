@@ -3,8 +3,10 @@
 # price-checker-health-alert.timer.example (as .timer). Adjust User and paths.
 #
 # Set ALERT_WEBHOOK_URL (and optionally ALERT_WEBHOOK_FORMAT=text for ntfy-style
-# endpoints) in /opt/pricechecker/.env. Without it, transitions are only logged:
+# endpoints) in /opt/pricechecker/shared/.env. Without it, transitions are only logged:
 #   journalctl -u price-checker-health-alert
+# While scripts/auto-update.sh switches releases it writes /run/price-checker/maintenance;
+# the script skips its check while that flag is fresh (under 30 minutes old).
 #
 # sudo systemctl daemon-reload
 # sudo systemctl enable --now price-checker-health-alert.timer
@@ -19,9 +21,10 @@ Type=oneshot
 User=pricechecker
 Group=pricechecker
 WorkingDirectory=/opt/pricechecker
-EnvironmentFile=-/opt/pricechecker/.env
+EnvironmentFile=-/opt/pricechecker/shared/.env
 # Keeps the last status in /var/lib/price-checker-health/health-status.
 StateDirectory=price-checker-health
-ExecStart=/opt/pricechecker/scripts/health-alert.sh
+# Root-owned copy, kept up to date by scripts/auto-update.sh.
+ExecStart=/opt/pricechecker/bin/health-alert.sh
 NoNewPrivileges=true
 PrivateTmp=true

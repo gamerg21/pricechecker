@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { KIOSK_LOGO_URL } from "@/lib/kiosk-logo-url";
 
 type KioskSettingsResponse = {
   screensaverEnabled: boolean;
@@ -16,7 +17,7 @@ export function SettingsClient({ children }: { children?: ReactNode }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
-  const [logoPreviewSrc, setLogoPreviewSrc] = useState("/kiosk-screensaver.png");
+  const [logoPreviewSrc, setLogoPreviewSrc] = useState(KIOSK_LOGO_URL);
   const [logoUploading, setLogoUploading] = useState(false);
   const [logoError, setLogoError] = useState<string | null>(null);
   const [logoSuccess, setLogoSuccess] = useState<string | null>(null);

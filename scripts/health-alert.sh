@@ -25,13 +25,25 @@
 # HTTP 200, or a 503 whose body says "down", is trusted; any other answer
 # (5xx, no answer) counts as down whatever the body says.
 #
+#   MAINTENANCE_FLAG      file written by scripts/auto-update.sh (and the release-layout
+#                         migration) while the app is deliberately stopped
+#                         (default /run/price-checker/maintenance). While it is fresh,
+#                         this script skips the check: no probe, no alert, state left
+#                         unchanged. A flag older than MAINTENANCE_MAX_AGE_MIN
+#                         (default 30) minutes is treated as stale and ignored.
+#
 # The webhook URL and token are passed to curl as a config on stdin, so neither
 # appears in the process list. Values containing a newline or CR are refused.
+# The sending code lives in scripts/lib/notify.sh (shared with auto-update.sh).
 #
 # Exit status: 0 normally (including when the app is down: that's what alerts are
 # for); 1 when the webhook POST fails or the config is invalid. The state file is
 # only updated after a successful POST, so a failed alert is retried on the next run.
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source-path=SCRIPTDIR source=lib/notify.sh
+. "$SCRIPT_DIR/lib/notify.sh"
 
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:3100/api/health}"
 ALERT_WEBHOOK_URL="${ALERT_WEBHOOK_URL:-}"
@@ -39,6 +51,8 @@ ALERT_WEBHOOK_FORMAT="${ALERT_WEBHOOK_FORMAT:-json}"
 ALERT_AUTH_TOKEN="${ALERT_AUTH_TOKEN:-}"
 ALERT_NAME="${ALERT_NAME:-price-checker@$(hostname -s 2>/dev/null || hostname)}"
 ALERT_CONFIRM_RUNS="${ALERT_CONFIRM_RUNS:-2}"
+MAINTENANCE_FLAG="${MAINTENANCE_FLAG:-/run/price-checker/maintenance}"
+MAINTENANCE_MAX_AGE_MIN="${MAINTENANCE_MAX_AGE_MIN:-30}"
 if [[ -n "${ALERT_STATE_FILE:-}" ]]; then
   STATE_FILE="$ALERT_STATE_FILE"
 elif [[ -n "${STATE_DIRECTORY:-}" ]]; then
@@ -57,20 +71,28 @@ log() { echo "health-alert: $*"; }
   exit 1
 }
 
+[[ "$MAINTENANCE_MAX_AGE_MIN" =~ ^[1-9][0-9]*$ ]] || {
+  log "ERROR: MAINTENANCE_MAX_AGE_MIN must be a positive integer (got '${MAINTENANCE_MAX_AGE_MIN}')"
+  exit 1
+}
+
 # Values go into a curl config file (on stdin), where a newline would start a new
 # option. Refuse them instead of trying to escape them. Never log the values.
-for var in ALERT_WEBHOOK_URL ALERT_AUTH_TOKEN; do
-  if [[ "${!var}" == *$'\n'* || "${!var}" == *$'\r'* ]]; then
-    log "ERROR: ${var} contains a newline or carriage return; fix it in the environment"
-    exit 1
-  fi
-done
+notify_check_config || exit 1
 
-# Escape for a double-quoted curl config value: backslashes and quotes.
-# (sed rather than ${var//}, whose backslash handling differs between bash versions.)
-curl_config_quote() {
-  printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')"
-}
+# --- Maintenance (planned update or migration) -----------------------------------
+# A fresh flag means the app is stopped on purpose: skip this run entirely and leave
+# the state and pending files alone, so neither a "down" nor a "recovered" alert is
+# sent for the planned restart. A stale flag (the updater died) is ignored.
+if [[ -f "$MAINTENANCE_FLAG" ]]; then
+  flag_mtime="$(stat -c %Y -- "$MAINTENANCE_FLAG" 2>/dev/null || echo 0)"
+  flag_age=$(( $(date +%s) - flag_mtime ))
+  if (( flag_age >= 0 && flag_age < MAINTENANCE_MAX_AGE_MIN * 60 )); then
+    log "maintenance in progress ($(head -c 200 -- "$MAINTENANCE_FLAG" 2>/dev/null | tr -d '\000-\037' || true)); skipping this check"
+    exit 0
+  fi
+  log "ignoring stale maintenance flag ${MAINTENANCE_FLAG} (${flag_age}s old)"
+fi
 
 # --- Probe ----------------------------------------------------------------------
 body=""
@@ -115,6 +137,7 @@ else
 fi
 
 previous="unknown"
+# shellcheck disable=SC2018 # status words are plain ASCII
 [[ -f "$STATE_FILE" ]] && previous="$(head -n 1 "$STATE_FILE" | tr -cd 'a-z')"
 [[ -n "$previous" ]] || previous="unknown"
 
@@ -159,42 +182,20 @@ if [[ -z "$ALERT_WEBHOOK_URL" ]]; then
   exit 0
 fi
 
-headers=()
-if [[ "$ALERT_WEBHOOK_FORMAT" == "text" ]]; then
-  content_type="text/plain; charset=utf-8"
-  payload="$message"
-  # ntfy reads these headers; other plain-text endpoints ignore them.
-  case "$status" in
-    ok) headers+=(-H "Title: Price checker recovered" -H "Tags: white_check_mark" -H "Priority: default") ;;
-    degraded) headers+=(-H "Title: Price checker degraded" -H "Tags: warning" -H "Priority: high") ;;
-    down) headers+=(-H "Title: Price checker DOWN" -H "Tags: rotating_light" -H "Priority: urgent") ;;
-  esac
-else
-  content_type="application/json"
-  # JSON-escape: backslashes, quotes, and drop control characters.
-  escaped="$(printf '%s' "$message" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g')"
-  payload="{\"text\":\"${escaped}\"}"
-fi
-
-# URL and token go in a curl config on stdin so neither appears in the process list.
-curl_config="url = $(curl_config_quote "$ALERT_WEBHOOK_URL")"
-if [[ -n "$ALERT_AUTH_TOKEN" ]]; then
-  curl_config+=$'\n'"header = $(curl_config_quote "Authorization: Bearer ${ALERT_AUTH_TOKEN}")"
-fi
+# ntfy title/tags/priority (used in text format only).
+case "$status" in
+  ok) title="Price checker recovered" tags="white_check_mark" priority="default" ;;
+  degraded) title="Price checker degraded" tags="warning" priority="high" ;;
+  down) title="Price checker DOWN" tags="rotating_light" priority="urgent" ;;
+esac
 
 # Only a 2xx counts as delivered: a 3xx (redirect not followed) or any error keeps the
 # old state so the next run retries.
-# Delivered only when curl itself succeeded (no transfer error such as a truncated
-# response) AND the answer is a 2xx.
-post_rc=0
-post_code="$(printf '%s\n' "$curl_config" | curl -sS --max-time 15 -K - -X POST \
-  -H "Content-Type: ${content_type}" ${headers[@]+"${headers[@]}"} \
-  --data-binary "$payload" -o /dev/null -w '%{http_code}')" || post_rc=$?
-if [[ "$post_rc" -eq 0 && "$post_code" =~ ^2[0-9][0-9]$ ]]; then
+if notify_send "$message" "$title" "$tags" "$priority"; then
   log "alert sent: ${message}"
   echo "$status" >"$STATE_FILE"
   rm -f -- "$PENDING_FILE"
 else
-  log "ERROR: webhook POST failed (HTTP ${post_code:-none}, curl exit ${post_rc}); will retry on the next run"
+  log "ERROR: webhook POST failed (HTTP ${NOTIFY_POST_CODE:-none}, curl exit ${NOTIFY_POST_RC}); will retry on the next run"
   exit 1
 fi

@@ -3,8 +3,9 @@
 import Image from "next/image";
 import { useEffect, useRef, useState } from "react";
 import { PriceCheckerShell } from "@/components/price-checker-shell";
+import { KIOSK_LOGO_URL } from "@/lib/kiosk-logo-url";
 
-const DEFAULT_SCREENSAVER_IMAGE = "/kiosk-screensaver.png";
+const DEFAULT_SCREENSAVER_IMAGE = KIOSK_LOGO_URL;
 const FALLBACK_SCREENSAVER_IMAGE = "/logo.svg";
 
 export default function Home() {

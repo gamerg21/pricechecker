@@ -19,6 +19,7 @@ import {
   getRequestMeta,
   type RequestMeta,
 } from "@/lib/request-meta";
+import { isSyncPaused, SYNC_PAUSE_RETRY_AFTER_SECONDS } from "@/lib/sync-pause";
 
 const SYNC_ROUTE = "/api/sync/products";
 /** Cap on per-item detail lists stored in detail_json for batch payloads. */
@@ -123,6 +124,25 @@ export async function POST(request: Request) {
       });
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+  }
+
+  if (isSyncPaused()) {
+    // An update is switching releases: accept nothing (it could be rolled back with the
+    // database), so the sender keeps the records and retries. Not counted as an error.
+    logSync(meta, {
+      status: 503,
+      level: "info",
+      outcome: "paused",
+      message: "Sync paused: a release update is in progress; the sender should retry",
+      reason: "update in progress",
+    });
+    return NextResponse.json(
+      { error: "Sync is paused while the server updates; retry later" },
+      {
+        status: 503,
+        headers: { "Retry-After": String(SYNC_PAUSE_RETRY_AFTER_SECONDS) },
+      },
+    );
   }
 
   let rawBody = "";

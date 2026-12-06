@@ -58,8 +58,10 @@ The page shows the first 200 rows of each list; "Download CSV" has all of them. 
 `GET /api/health` needs no login and returns only aggregate numbers:
 
 ```json
-{"status":"ok","checks":{"db":"ok","lastSuccessfulSyncAgeMin":3,"errorRate1h":0,"errorRate24h":0.0042,"dbSizeBytes":551550976},"reasons":["2 unauthorized sync attempt(s) in the last hour"],"checkedAt":"2026-11-28T17:00:00.000Z"}
+{"status":"ok","checks":{"db":"ok","lastSuccessfulSyncAgeMin":3,"errorRate1h":0,"errorRate24h":0.0042,"dbSizeBytes":551550976},"reasons":["2 unauthorized sync attempt(s) in the last hour"],"checkedAt":"2026-11-28T17:00:00.000Z","version":"1.3.0"}
 ```
+
+`version` (from 1.3.0) is the running release; `scripts/auto-update.sh` checks it after switching releases.
 
 | Status | When | HTTP |
 |--------|------|------|

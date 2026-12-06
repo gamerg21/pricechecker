@@ -1,0 +1,46 @@
+# Example: nightly automatic update (scripts/auto-update.sh).
+# Install as /etc/systemd/system/price-checker-auto-update.service together with
+# price-checker-auto-update.timer.example (as .timer). Needs the release-directory
+# layout (scripts/migrate-to-release-layout.sh) and sqlite3, git, curl, flock.
+#
+# Runs as root: it stops/starts the app and switches releases. Builds run as the
+# build user pricechecker-build (no access to shared/ or other releases); database work
+# runs as the app user (runuser). The script runs from the root-owned copy in
+# /opt/pricechecker/bin, which each successful update refreshes from the commit the new
+# release was built from.
+#
+# Settings: AUTO_UPDATE=on|notify|off (default off) and the ALERT_* values, read from
+# /opt/pricechecker/shared/.env by the script itself. Repository URL and tag signature
+# checks: /etc/price-checker/auto-update.conf (root-owned; AUTO_UPDATE=on needs tag
+# signatures). Turn the timer on only after an attended first update
+# (docs/on-prem-deployment.md §10, "Rollout").
+#
+# Killed by a signal or a timeout (OOM, TimeoutStartSec) it is started again, and the new
+# run first finishes an interrupted release switch. A run that exits with an error is
+# not restarted. price-checker-update-resume.service does the same after a reboot.
+#
+# sudo systemctl daemon-reload
+# sudo systemctl enable --now price-checker-auto-update.timer
+# Update now:   sudo systemctl start price-checker-auto-update
+# Logs:         journalctl -u price-checker-auto-update
+# Dry run:      sudo /opt/pricechecker/bin/auto-update.sh --dry-run
+
+[Unit]
+Description=Price Checker automatic update
+After=network-online.target
+Wants=network-online.target
+# At most 3 restarts an hour (Restart= below).
+StartLimitIntervalSec=1h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+ExecStart=/opt/pricechecker/bin/auto-update.sh
+# Keeps failed-tags, the notify-mode marker and run logs in /var/lib/price-checker-update.
+StateDirectory=price-checker-update
+StateDirectoryMode=0700
+# Lock wait (up to 30 min) + build + switch + health checks, with room to spare.
+TimeoutStartSec=2h
+Restart=on-abnormal
+RestartSec=60
+Nice=5
