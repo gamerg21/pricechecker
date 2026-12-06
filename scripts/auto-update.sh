@@ -390,7 +390,9 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 # This boot (written into the switch journal: a resume tells a reboot from the same boot).
 CUR_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
 if [[ -n "$NON_ROOT_TEST" && -n "${AUTO_UPDATE_TEST_BOOT_ID:-}" ]]; then CUR_BOOT_ID="$AUTO_UPDATE_TEST_BOOT_ID"; fi
-[[ "$CUR_BOOT_ID" =~ ^[0-9a-f-]{36}$ ]] || CUR_BOOT_ID=""
+# The canonical lowercase UUID only: anything else is an unknown boot, never "another boot".
+BOOT_ID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+[[ "$CUR_BOOT_ID" =~ $BOOT_ID_RE ]] || CUR_BOOT_ID=""
 TMP_ITEMS=()
 FLAG_SET=0
 SWITCH_ACTIVE=0 # 1 while a switch is in progress and no deliberate exit was taken
@@ -619,7 +621,7 @@ journal_read() { # parse and validate; returns 1 when the journal is unusable
   # The boot id and the restart watch baseline, field by field: one that is missing or
   # malformed is dropped, so an unknown boot or an incomplete baseline reaches
   # resume_baseline_ok, which rolls back.
-  [[ "$J_BOOT_ID" =~ ^[0-9a-f-]{36}$ ]] || J_BOOT_ID=""
+  [[ "$J_BOOT_ID" =~ $BOOT_ID_RE ]] || J_BOOT_ID=""
   [[ "$J_MAINPID" =~ ^[1-9][0-9]*$ ]] || J_MAINPID=""
   [[ "$J_NRESTARTS" =~ ^[0-9]+$ ]] || J_NRESTARTS=""
   [[ "$J_PRESTART" =~ ^[0-9]+$ ]] || J_PRESTART=""
@@ -692,17 +694,19 @@ gate_matches() {
 # --json=short. Without: busctl's plain output, parsed exactly (strings in double quotes,
 # C-escaped: \\ \" \' \n ... \ooo).
 bus() { busctl --system "$@" 9>&-; }
-# The unit's object path from Manager.GetUnit, in UNIT_OBJ; 1 when it cannot be read.
+# The unit's object path from Manager.LoadUnit, in UNIT_OBJ; 1 when it cannot be read.
+# LoadUnit, not GetUnit: systemd unloads a stopped, unreferenced unit that is not
+# enabled, and GetUnit then fails (it would refuse right after our own stop).
 unit_object_path() {
   local out unit="$SERVICE" m=org.freedesktop.systemd1 ok='^/org/freedesktop/systemd1/unit/[A-Za-z0-9_]+$'
   [[ "$unit" == *.service ]] || unit="$unit.service"
   UNIT_OBJ=""
   if command -v jq >/dev/null 2>&1; then
-    out="$(bus --json=short call "$m" /org/freedesktop/systemd1 "$m.Manager" GetUnit s "$unit" 2>/dev/null)" &&
+    out="$(bus --json=short call "$m" /org/freedesktop/systemd1 "$m.Manager" LoadUnit s "$unit" 2>/dev/null)" &&
       UNIT_OBJ="$(printf '%s' "$out" | jq -r 'if type == "object" and .type == "o" and (.data | type) == "array" and (.data | length) == 1 and (.data[0] | type) == "string" then .data[0] else error("not one object path") end' 2>/dev/null)" ||
       UNIT_OBJ=""
   else
-    out="$(bus call "$m" /org/freedesktop/systemd1 "$m.Manager" GetUnit s "$unit" 2>/dev/null)" || out=""
+    out="$(bus call "$m" /org/freedesktop/systemd1 "$m.Manager" LoadUnit s "$unit" 2>/dev/null)" || out=""
     if [[ "$out" =~ ^o\ \"([^\"]*)\"$ ]]; then UNIT_OBJ="${BASH_REMATCH[1]}"; fi
   fi
   [[ "$UNIT_OBJ" =~ $ok ]] || {
@@ -723,7 +727,7 @@ unit_env_entries() {
     return 1
   fi
   if ! unit_object_path; then
-    ENV_READ_REASON="could not read its object path with busctl call GetUnit"
+    ENV_READ_REASON="could not read its object path with busctl call LoadUnit"
     return 1
   fi
   if command -v jq >/dev/null 2>&1; then
@@ -2172,8 +2176,10 @@ if [[ "$AUTO_UPDATE" == "notify" ]]; then
 fi
 
 # --- Preflight -----------------------------------------------------------------------
-preflight_fail() { # KEY MESSAGE
-  log "ERROR: preflight: $2"
+preflight_fail() { # KEY MESSAGE (keys ending in -switch: the recheck after the build)
+  local stage=preflight
+  [[ "$1" == *-switch ]] && stage="post-build recheck"
+  log "ERROR: $stage: $2"
   [[ "$DRY_RUN" == 1 ]] && exit 1
   alert_once "preflight:$1" "[${ALERT_NAME}] Update to ${TO} not started: $2 (live app unchanged on ${FROM})" \
     "Price checker update not started" "warning" "high"
@@ -2453,7 +2459,7 @@ start_gate_ok() {
   GATE_UNIT_REASON=""
 }
 # What systemd has loaded, read as structured data over D-Bus (busctl get-property
-# ExecConditionEx on the unit's object path from GetUnit). systemctl show joins argv with
+# ExecConditionEx on the unit's object path from LoadUnit). systemctl show joins argv with
 # blanks, so a script split into several arguments looks like the gate there, and
 # NeedDaemonReload compares mtimes, so a drop-in restored with its old mtime (cp -a) leaves
 # such a gate loaded with NeedDaemonReload=no. Required: exactly one entry, path /bin/sh,
@@ -2476,7 +2482,7 @@ loaded_gate_ok() { # WANT; 1 and GATE_UNIT_REASON when not
   fi
   command -v jq >/dev/null 2>&1 && jq=1
   if ! unit_object_path; then
-    GATE_UNIT_REASON+=": could not read its object path with busctl call GetUnit)"
+    GATE_UNIT_REASON+=": could not read its object path with busctl call LoadUnit)"
     return 1
   fi
   path="$UNIT_OBJ"
