@@ -794,6 +794,7 @@ EnvironmentFile=-$APP_BASE/shared/.env
 Environment=SQLITE_PATH=$APP_BASE/shared/data/price-checker.db
 Environment=KIOSK_LOGO_PATH=$APP_BASE/shared/public/kiosk-screensaver.png
 Environment=SYNC_PAUSE_FILE=$APP_BASE/shared/state/sync-paused
+Environment=SYNC_PAUSE_JOURNAL=$APP_BASE/shared/state/switch-in-progress
 # Start gate (see deploy/price-checker.service.example): while a release switch journal
 # exists, only the updater's start permit ($UPDATER_START_FLAG) lets a start through, so
 # no boot or manual start runs a release, possibly the old one, mid-switch.

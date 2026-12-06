@@ -32,9 +32,12 @@ Environment=SQLITE_PATH=/opt/pricechecker/shared/data/price-checker.db
 Environment=KIOSK_LOGO_PATH=/opt/pricechecker/shared/public/kiosk-screensaver.png
 # While this file exists (scripts/auto-update.sh creates it during a release switch) and is
 # under 30 minutes old, POST /api/sync/products answers 503 + Retry-After and writes nothing.
-# Set it here (or in a drop-in's Environment=), never in .env: scripts/auto-update.sh refuses
-# to update while an EnvironmentFile= mentions SYNC_PAUSE_ at all, comments included.
+# Set both here (or in a drop-in's Environment=), never in .env: scripts/auto-update.sh
+# requires both explicitly in Environment=, and refuses to update while an EnvironmentFile=
+# mentions SYNC_PAUSE_ at all (comments included), or systemctl set-environment or
+# PassEnvironment= would supply one.
 Environment=SYNC_PAUSE_FILE=/opt/pricechecker/shared/state/sync-paused
+Environment=SYNC_PAUSE_JOURNAL=/opt/pricechecker/shared/state/switch-in-progress
 EnvironmentFile=-/opt/pricechecker/shared/.env
 # Start gate (runs as root: "+"). While the release switch journal exists, a start goes
 # through only with the updater's start permit /run/price-checker/updater-start:

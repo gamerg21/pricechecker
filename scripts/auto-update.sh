@@ -44,15 +44,19 @@
 #      resume unit enabled for boot ("enabled", linked in multi-user.target.wants), the
 #      app unit's current start gate (no daemon-reload pending; ExecCondition= run as
 #      root, exactly the example unit's one-line gate with our journal, permit and updater
-#      paths, read from the unit files themselves and as loaded), leftovers of
+#      paths, read from the unit files themselves and as loaded; the drop-ins on disk are
+#      the ones loaded), leftovers of
 #      interrupted builds removed, free disk on each filesystem (release + 2 x (database
 #      + WAL)), current health, and the sync gate: as the running app reports it in
 #      /api/health from 1.3.0 on (enabled, on the sha256 of our flag and journal paths),
-#      and as the unit's environment gives it to the next start: SYNC_PAUSE_FILE (and
-#      SYNC_PAUSE_JOURNAL) only from the unit's Environment=; an EnvironmentFile= that
-#      contains SYNC_PAUSE_ anywhere, cannot be read or uses globs, or an
-#      UnsetEnvironment= naming them, is refused; checked again before the new release
-#      starts.
+#      and as the unit's environment gives it to the next start: SYNC_PAUSE_FILE and
+#      SYNC_PAUSE_JOURNAL both set explicitly, only by the unit's Environment= (read over
+#      D-Bus); an EnvironmentFile= that contains SYNC_PAUSE_ anywhere, cannot be read or
+#      uses globs, an UnsetEnvironment= or PassEnvironment= naming them, SYNC_PAUSE_ in the
+#      service manager's environment, or in a .env file next start loads from the release,
+#      is refused. Every systemd read these checks use fails closed. Both gates are
+#      checked again after the build, right before the switch, and the sync gate again
+#      before the new release starts.
 #      Alerts once per tag and reason (marked only once the webhook took it).
 #   7. build releases/<tag>.tmp as the build user (pricechecker-build, no access to
 #      shared/ or other releases), with a throwaway SQLITE_PATH and a per-build npm cache,
@@ -62,7 +66,8 @@
 #      hard link outside the tree, the tree is root:pricechecker and read-only for the
 #      app, and no path root writes to is a symlink (one is fails the build).
 #   8. switch, journalled phase by phase (each phase written and fsynced before the step
-#      it names): check the unit's sync gate again, pause syncs and alerts, stop the app,
+#      it names): check the start gate and the unit's sync gate again (a failure stops
+#      here: not started, FROM keeps running), pause syncs and alerts, stop the app,
 #      copy the database with VACUUM INTO
 #      (+ quick_check, size and hash recorded), switch `current` (directory fsynced), start
 #      the app. The free space for the copy and a rollback is checked again right before.
@@ -124,7 +129,8 @@
 # (main), STATE_DIR ($STATE_DIRECTORY or /var/lib/price-checker-update), MAINTENANCE_FLAG
 # (/run/price-checker/maintenance), UPDATER_START_FLAG (/run/price-checker/updater-start,
 # must match the app unit's ExecCondition=), RESUME_UNIT (price-checker-update-resume),
-# SYSTEMD_DIR (/etc/systemd/system; where the resume unit's boot link is checked),
+# SYSTEMD_DIR (/etc/systemd/system; where the resume unit's boot link is checked, and
+# drop-ins are looked for in place of /etc/systemd/system),
 # CRON_ALLOW, CRON_DENY, AT_ALLOW, AT_DENY (/etc/cron.allow, ...), CRON_SPOOL_DIRS
 # (/var/spool/cron/crontabs /var/spool/cron/tabs /var/spool/cron), SYNC_PAUSE_FILE
 # ($APP_BASE/shared/state/sync-paused; the app must report the same in /api/health),
@@ -610,9 +616,10 @@ journal_read() { # parse and validate; returns 1 when the journal is unusable
   J_PRE_SHA256="$PRE_SHA256" J_PRE_SCHEMA="$PRE_SCHEMA" J_STAGED="$STAGED" J_ASIDE="$ASIDE"
   J_PHASE="$PHASE" J_REASON="$REASON" J_UPDATED="$UPDATED"
   J_BOOT_ID="$BOOT_ID" J_MAINPID="$MAINPID" J_NRESTARTS="$NRESTARTS" J_PRESTART="$PRESTART_NRESTARTS"
-  [[ -z "$J_BOOT_ID" || "$J_BOOT_ID" =~ ^[0-9a-f-]{36}$ ]] || return 1
-  # The restart watch baseline, field by field: one that is missing or not a number is
-  # dropped, so an incomplete baseline reaches resume_baseline_ok, which rolls back.
+  # The boot id and the restart watch baseline, field by field: one that is missing or
+  # malformed is dropped, so an unknown boot or an incomplete baseline reaches
+  # resume_baseline_ok, which rolls back.
+  [[ "$J_BOOT_ID" =~ ^[0-9a-f-]{36}$ ]] || J_BOOT_ID=""
   [[ "$J_MAINPID" =~ ^[1-9][0-9]*$ ]] || J_MAINPID=""
   [[ "$J_NRESTARTS" =~ ^[0-9]+$ ]] || J_NRESTARTS=""
   [[ "$J_PRESTART" =~ ^[0-9]+$ ]] || J_PRESTART=""
@@ -679,72 +686,195 @@ gate_matches() {
   fi
   [[ -z "$GATE_REASON" ]]
 }
+# Reads of the app unit from systemd fail closed: a read that fails (exit status checked,
+# never taken as empty) or whose output cannot be parsed counts as "not our gate".
+# D-Bus (busctl): structured values, as systemd has them loaded. With jq: busctl
+# --json=short. Without: busctl's plain output, parsed exactly (strings in double quotes,
+# C-escaped: \\ \" \' \n ... \ooo).
+bus() { busctl --system "$@" 9>&-; }
+# The unit's object path from Manager.GetUnit, in UNIT_OBJ; 1 when it cannot be read.
+unit_object_path() {
+  local out unit="$SERVICE" m=org.freedesktop.systemd1 ok='^/org/freedesktop/systemd1/unit/[A-Za-z0-9_]+$'
+  [[ "$unit" == *.service ]] || unit="$unit.service"
+  UNIT_OBJ=""
+  if command -v jq >/dev/null 2>&1; then
+    out="$(bus --json=short call "$m" /org/freedesktop/systemd1 "$m.Manager" GetUnit s "$unit" 2>/dev/null)" &&
+      UNIT_OBJ="$(printf '%s' "$out" | jq -r 'if type == "object" and .type == "o" and (.data | type) == "array" and (.data | length) == 1 and (.data[0] | type) == "string" then .data[0] else error("not one object path") end' 2>/dev/null)" ||
+      UNIT_OBJ=""
+  else
+    out="$(bus call "$m" /org/freedesktop/systemd1 "$m.Manager" GetUnit s "$unit" 2>/dev/null)" || out=""
+    if [[ "$out" =~ ^o\ \"([^\"]*)\"$ ]]; then UNIT_OBJ="${BASH_REMATCH[1]}"; fi
+  fi
+  [[ "$UNIT_OBJ" =~ $ok ]] || {
+    UNIT_OBJ=""
+    return 1
+  }
+}
+# The unit's Environment= as loaded (D-Bus property Environment, a string array): one
+# element of UNIT_ENV per entry, in its escaped form without the quotes (JSON with jq,
+# busctl's C escapes without). An entry without a backslash is exactly its bytes.
+# 1 and ENV_READ_REASON when it cannot be read or parsed.
+unit_env_entries() {
+  local out rest n tok m=org.freedesktop.systemd1 re='^ "(([^"\\]|\\.)*)"'
+  local LC_ALL=C
+  UNIT_ENV=() ENV_READ_REASON=""
+  if ! command -v busctl >/dev/null 2>&1; then
+    ENV_READ_REASON="busctl not found"
+    return 1
+  fi
+  if ! unit_object_path; then
+    ENV_READ_REASON="could not read its object path with busctl call GetUnit"
+    return 1
+  fi
+  if command -v jq >/dev/null 2>&1; then
+    if ! out="$(bus --json=short get-property "$m" "$UNIT_OBJ" "$m.Service" Environment 2>/dev/null)"; then
+      ENV_READ_REASON="busctl get-property Environment failed"
+      return 1
+    fi
+    if ! out="$(printf '%s' "$out" | jq -r 'if type == "object" and .type == "as" and (.data | type) == "array" and all(.data[]; type == "string") then .data[] | @json else error("not a string array") end' 2>/dev/null)"; then
+      ENV_READ_REASON="busctl get-property Environment gave no string array"
+      return 1
+    fi
+    if [[ -n "$out" ]]; then
+      while IFS= read -r tok; do
+        if [[ ! "$tok" =~ ^\"(.*)\"$ ]]; then
+          ENV_READ_REASON="busctl get-property Environment gave an unparseable entry"
+          return 1
+        fi
+        UNIT_ENV+=("${BASH_REMATCH[1]}")
+      done <<<"$out"
+    fi
+  else
+    if ! out="$(bus get-property "$m" "$UNIT_OBJ" "$m.Service" Environment 2>/dev/null)"; then
+      ENV_READ_REASON="busctl get-property Environment failed"
+      return 1
+    fi
+    if [[ ! "$out" =~ ^as\ (0|[1-9][0-9]{0,5}) ]]; then
+      ENV_READ_REASON="busctl get-property Environment gave no string array"
+      return 1
+    fi
+    n="${BASH_REMATCH[1]}" rest="${out:${#BASH_REMATCH[0]}}"
+    while [[ "$rest" =~ $re ]]; do
+      UNIT_ENV+=("${BASH_REMATCH[1]}")
+      rest="${rest:${#BASH_REMATCH[0]}}"
+    done
+    if [[ -n "$rest" || "${#UNIT_ENV[@]}" != "$n" ]]; then
+      UNIT_ENV=()
+      ENV_READ_REASON="busctl get-property Environment gave output that is not exactly $n quoted strings"
+      return 1
+    fi
+  fi
+}
+# A systemctl show property of the app unit, in UNIT_PROP; 1 when systemctl fails.
+unit_prop() {
+  UNIT_PROP=""
+  UNIT_PROP="$(svc show -p "$1" --value "$SERVICE" 2>/dev/null)"
+}
 # The sync gate the NEXT start of the app gets from its unit. SYNC_PAUSE_FILE and
 # SYNC_PAUSE_JOURNAL count only from the unit's own Environment= (as systemd has it
-# loaded: unit and drop-ins, later wins; the journal defaults as in the app). Environment
-# files are not parsed: an EnvironmentFile= that contains the bytes SYNC_PAUSE_ anywhere
-# (comments included), one without a leading "-" that cannot be read, one with glob
-# characters (*?[; systemd expands them), a quoted Environment= entry naming them and an
-# UnsetEnvironment= naming them all count as "not our gate". So does an empty value (set
-# but empty is not our gate). Used by the preflight, right before the switch, right before
-# the new release is started and before a verified one is restarted: a release must never
-# start with a gate that is off or watches other paths, since it would take syncs that a
-# rollback then loses. GATE_REASON says why not.
-unit_gate_matches() {
-  local -a kvs=()
-  local kv f env rc opt flag="" journal="" odd="" flag_set=0 journal_set=0
+# loaded, read over D-Bus as a string array: unit and drop-ins, later wins), and both must
+# be set there explicitly, not empty, to our flag and journal; an entry for either key with
+# an escaped (quote, backslash, control or non-ASCII) character is refused. Other entries
+# do not matter. Environment files are not parsed: an EnvironmentFile= that contains the
+# bytes SYNC_PAUSE_ anywhere (comments included), one without a leading "-" that cannot be
+# read, one with glob characters (*?[; systemd expands them), an UnsetEnvironment= or
+# PassEnvironment= naming SYNC_PAUSE_, SYNC_PAUSE_ in the service manager's environment
+# (systemctl set-environment; every unit inherits it) and, with $1 = the release that
+# would start, a .env file that next start loads from it (.env, .env.production,
+# .env.local, .env.production.local) containing SYNC_PAUSE_ all count as "not our gate".
+# Used by the preflight, right before the switch, right before the new release is started
+# and before a verified one is restarted: a release must never start with a gate that is
+# off or watches other paths, since it would take syncs that a rollback then loses.
+# GATE_REASON says why not.
+unit_gate_matches() { # [RELEASE_DIR]
+  local kv f rc opt out flag="" journal="" odd="" flag_set=0 journal_set=0 rel="${1:-}"
   GATE_REASON=""
-  env="$(svc show -p Environment --value "$SERVICE" 2>/dev/null || true)"
-  # systemctl quotes an entry with blanks or special characters; such an entry for our
-  # keys cannot be compared word by word.
-  if [[ "$env" == *SYNC_PAUSE_* && "$env" == *[\"\'\\]* ]]; then odd="a quoted or escaped Environment= entry"; fi
-  read -ra kvs <<<"$env"
-  for kv in ${kvs[@]+"${kvs[@]}"}; do
+  if ! unit_env_entries; then
+    odd="could not read its Environment= over D-Bus ($ENV_READ_REASON)"
+  fi
+  for kv in ${UNIT_ENV[@]+"${UNIT_ENV[@]}"}; do
     case "$kv" in
-      SYNC_PAUSE_FILE=*) flag="${kv#*=}" flag_set=1 ;;
-      SYNC_PAUSE_JOURNAL=*) journal="${kv#*=}" journal_set=1 ;;
-      *SYNC_PAUSE_*) odd="an Environment= entry that names SYNC_PAUSE_ ($kv)" ;;
+      SYNC_PAUSE_FILE=* | SYNC_PAUSE_JOURNAL=*)
+        if [[ "$kv" == *\\* ]]; then
+          odd="the Environment= entry \"$kv\" has an escaped character (quote, backslash, control or non-ASCII byte)"
+        elif [[ "$kv" == SYNC_PAUSE_FILE=* ]]; then
+          flag="${kv#*=}" flag_set=1
+        else
+          journal="${kv#*=}" journal_set=1
+        fi
+        ;;
     esac
   done
-  while IFS= read -r f; do
-    [[ -n "$f" ]] || continue
-    opt=0
-    if [[ "$f" == *" (ignore_errors=yes)" ]]; then opt=1; fi
-    f="${f% (ignore_errors=*)}"
-    if [[ "$f" != /* ]]; then
-      odd="EnvironmentFile '$f' (not an absolute path)"
-      continue
+  if ! unit_prop EnvironmentFiles; then
+    odd="could not read EnvironmentFiles of $SERVICE from systemd"
+  else
+    while IFS= read -r f; do
+      [[ -n "$f" ]] || continue
+      if [[ ! "$f" =~ ^(.+)\ \(ignore_errors=(yes|no)\)$ ]]; then
+        odd="EnvironmentFiles entry '$f' cannot be parsed"
+        continue
+      fi
+      f="${BASH_REMATCH[1]}" opt=0
+      [[ "${BASH_REMATCH[2]}" == no ]] || opt=1
+      if [[ "$f" != /* ]]; then
+        odd="EnvironmentFile '$f' (not an absolute path)"
+        continue
+      fi
+      if [[ "$f" == *[*?[]* ]]; then
+        odd="EnvironmentFile '$f' (glob characters: systemd would read every file it matches)"
+        continue
+      fi
+      if [[ "$opt" == 1 && ! -e "$f" ]]; then continue; fi # "-" and missing: systemd skips it
+      # The whole file, read directly (no pipe): 0 it names SYNC_PAUSE_, 1 it does not,
+      # anything else (missing, unreadable, a directory) cannot be checked.
+      rc=0
+      LC_ALL=C grep -aqF -- SYNC_PAUSE_ "$f" 2>/dev/null || rc=$?
+      if [[ "$rc" == 0 ]]; then
+        odd="EnvironmentFile $f contains SYNC_PAUSE_ (comments included): SYNC_PAUSE_FILE and SYNC_PAUSE_JOURNAL may only be set by Environment= in the unit; remove every SYNC_PAUSE_ line from that file"
+      elif [[ "$rc" != 1 ]]; then
+        odd="EnvironmentFile $f cannot be read (grep exit $rc)"
+      fi
+    done <<<"$UNIT_PROP"
+  fi
+  for kv in UnsetEnvironment PassEnvironment; do
+    if ! unit_prop "$kv"; then
+      odd="could not read $kv of $SERVICE from systemd"
+    elif [[ "$UNIT_PROP" == *SYNC_PAUSE_* ]]; then
+      odd="$kv= names SYNC_PAUSE_ ($(printf '%s' "$UNIT_PROP" | tr ' ' '\n' | grep -F SYNC_PAUSE_ | paste -sd ' '))"
     fi
-    if [[ "$f" == *[*?[]* ]]; then
-      odd="EnvironmentFile '$f' (glob characters: systemd would read every file it matches)"
-      continue
-    fi
-    if [[ "$opt" == 1 && ! -e "$f" ]]; then continue; fi # "-" and missing: systemd skips it
-    # The whole file, read directly (no pipe): 0 it names SYNC_PAUSE_, 1 it does not,
-    # anything else (missing, unreadable, a directory) cannot be checked.
-    rc=0
-    LC_ALL=C grep -aqF -- SYNC_PAUSE_ "$f" 2>/dev/null || rc=$?
-    if [[ "$rc" == 0 ]]; then
-      odd="EnvironmentFile $f contains SYNC_PAUSE_ (comments included): SYNC_PAUSE_FILE and SYNC_PAUSE_JOURNAL may only be set by Environment= in the unit; remove every SYNC_PAUSE_ line from that file"
-    elif [[ "$rc" != 1 ]]; then
-      odd="EnvironmentFile $f cannot be read (grep exit $rc)"
-    fi
-  done < <(svc show -p EnvironmentFiles --value "$SERVICE" 2>/dev/null)
-  read -ra kvs <<<"$(svc show -p UnsetEnvironment --value "$SERVICE" 2>/dev/null)"
-  for kv in ${kvs[@]+"${kvs[@]}"}; do
-    case "$kv" in *SYNC_PAUSE_*) odd="UnsetEnvironment= names SYNC_PAUSE_ ($kv)" ;; esac
   done
-  [[ -n "$flag" && "$journal_set" == 0 ]] && journal="$(dirname -- "$flag")/switch-in-progress"
+  if ! out="$(svc show-environment 2>/dev/null)"; then
+    odd="could not read the service manager's environment (systemctl show-environment)"
+  elif [[ "$out" == *SYNC_PAUSE_* ]]; then
+    odd="the service manager's environment has $(printf '%s\n' "$out" | grep -F SYNC_PAUSE_ | cut -d = -f 1 | paste -sd ' ') (every unit inherits it: systemctl unset-environment it)"
+  fi
+  if [[ -n "$rel" ]]; then
+    for f in .env .env.production .env.local .env.production.local; do
+      f="$rel/$f"
+      [[ -e "$f" ]] || continue
+      rc=0
+      LC_ALL=C grep -aqF -- SYNC_PAUSE_ "$f" 2>/dev/null || rc=$?
+      if [[ "$rc" == 0 ]]; then
+        odd="$f contains SYNC_PAUSE_ (next start loads it)"
+      elif [[ "$rc" != 1 ]]; then
+        odd="$f cannot be read (grep exit $rc; next start loads it)"
+      fi
+    done
+  fi
   if [[ -n "$odd" ]]; then
     GATE_REASON="the environment $SERVICE starts with cannot be checked: $odd"
-  elif [[ -z "$flag" && "$flag_set" == 1 ]]; then
-    GATE_REASON="$SERVICE would start with its sync gate off (SYNC_PAUSE_FILE is set but empty in its environment)"
+  elif [[ "$flag_set" == 0 ]]; then
+    GATE_REASON="$SERVICE would start with its sync gate off (SYNC_PAUSE_FILE is not set in its Environment=)"
   elif [[ -z "$flag" ]]; then
-    GATE_REASON="$SERVICE would start with its sync gate off (SYNC_PAUSE_FILE is not set in its environment)"
+    GATE_REASON="$SERVICE would start with its sync gate off (Environment=SYNC_PAUSE_FILE= is set but empty)"
+  elif [[ "$journal_set" == 0 ]]; then
+    GATE_REASON="SYNC_PAUSE_JOURNAL is not set in the Environment= of $SERVICE (it must be set explicitly: Environment=SYNC_PAUSE_JOURNAL=$JOURNAL)"
   elif [[ -z "$journal" ]]; then
-    GATE_REASON="$SERVICE would start with SYNC_PAUSE_JOURNAL set but empty in its environment (leave it out, or set it to $JOURNAL)"
-  elif [[ "$flag" != "$SYNC_PAUSE_FILE" || "$journal" != "$JOURNAL" ]]; then
-    GATE_REASON="$SERVICE would start with its sync gate on flag '$flag' and journal '$journal', not $SYNC_PAUSE_FILE and $JOURNAL"
+    GATE_REASON="$SERVICE would start with Environment=SYNC_PAUSE_JOURNAL= set but empty (set it to $JOURNAL)"
+  elif [[ "$flag" != "$SYNC_PAUSE_FILE" ]]; then
+    GATE_REASON="$SERVICE would start with its sync gate on another flag (Environment=SYNC_PAUSE_FILE=$flag, not $SYNC_PAUSE_FILE)"
+  elif [[ "$journal" != "$JOURNAL" ]]; then
+    GATE_REASON="$SERVICE would start with its sync gate on another journal (Environment=SYNC_PAUSE_JOURNAL=$journal, not $JOURNAL)"
   fi
   [[ -z "$GATE_REASON" ]]
 }
@@ -1286,8 +1416,11 @@ snapshot_db() {
 }
 
 update_switch() { # fresh update: everything built and checked
-  # The build took a while: the unit's environment is checked again before anything stops.
-  unit_gate_matches || preflight_fail sync-gate-switch "$GATE_REASON; syncs would not be paused while $TO is verified (set Environment=SYNC_PAUSE_FILE=$SYNC_PAUSE_FILE in the unit, see deploy/price-checker.service.example, and remove every SYNC_PAUSE_ line from .env and other environment files, comments included; docs/on-prem-deployment.md, Syncs during a switch); $RELEASES/$TO is built but was not switched to"
+  # The build took a while: the start gate (unit files, D-Bus, no reload pending) and the
+  # sync gate the unit gives the next start (with the built release's .env files) are
+  # checked again, right before anything is journalled or stopped.
+  start_gate_ok || preflight_fail units-switch "the app unit $SERVICE has no current start gate ($GATE_UNIT_REASON); $START_GATE_FIX; $RELEASES/$TO is built but was not switched to"
+  unit_gate_matches "$RELEASES/$TO" || preflight_fail sync-gate-switch "$GATE_REASON; syncs would not be paused while $TO is verified ($GATE_FIX); $RELEASES/$TO is built but was not switched to"
   J_KIND=update J_FROM="$FROM" J_TO="$TO" J_SHA="$SHA" J_PRE_COPY="$PRE_COPY" J_PRE_SIZE="" J_PRE_SHA256=""
   J_PRE_SCHEMA="" J_STAGED="" J_ASIDE="" J_REASON=""
   set_flag "$FROM -> $TO"
@@ -1321,7 +1454,7 @@ update_switch() { # fresh update: everything built and checked
 start_and_verify() { # current is on TO, the service is stopped
   # Never start TO with a sync gate that is off or watches other paths (the unit's
   # environment may have changed since the preflight): it would take syncs a rollback loses.
-  if ! unit_gate_matches; then
+  if ! unit_gate_matches "$RELEASES/$TO"; then
     J_REASON="not started: $GATE_REASON"
     log "ERROR: $TO $J_REASON"
     rollback_update
@@ -1632,7 +1765,7 @@ resume_verified() { # forward | back
     return 0
   fi
   START_OK=1
-  if ! unit_gate_matches; then
+  if ! unit_gate_matches "$RELEASES/$TO"; then
     J_REASON="$TO was verified before the interruption but is not started again: $GATE_REASON"
     log "ERROR: $J_REASON"
     rollback_update
@@ -2149,6 +2282,8 @@ fi
 #    files say;
 #  - the unit files: FragmentPath, then each of DropInPaths, read directly in systemd's
 #    order, as systemd parses them (gate_unit_lines);
+#  - the drop-ins on disk, in every unit directory, are the loaded DropInPaths
+#    (dropins_current): one in a directory created since the last reload is not loaded;
 #  - what systemd has loaded, read over D-Bus as structured data (loaded_gate_ok): one
 #    ExecConditionEx entry, /bin/sh as root ("+": flags exactly privileged) with argv
 #    exactly /bin/sh, -c, <script>. This one is authoritative: NeedDaemonReload compares
@@ -2180,16 +2315,83 @@ gate_unit_line() { # LOGICAL PHYSICAL; uses gate_unit_lines' sect
       ;;
   esac
 }
-gate_unit_lines() {
-  local f raw t acc phys n sect first bs w=$' \t'
-  local -a paths=()
-  GATE_LINES=() GATE_UNIT_REASON=""
-  read -ra paths <<<"$(svc show -p FragmentPath --value "$SERVICE" 2>/dev/null) $(svc show -p DropInPaths --value "$SERVICE" 2>/dev/null)"
-  if ((${#paths[@]} == 0)); then
-    GATE_UNIT_REASON="systemd reports no FragmentPath for $SERVICE"
+# unit_files: FragmentPath (UNIT_FRAGMENT) and DropInPaths (UNIT_DROPINS) as systemd has
+# them loaded; 1 and GATE_UNIT_REASON when either cannot be read or parsed (a fragment that
+# is not one absolute path, a drop-in that is not an absolute path ending in .conf).
+unit_files() {
+  local f
+  UNIT_FRAGMENT="" UNIT_DROPINS=()
+  if ! unit_prop FragmentPath; then
+    GATE_UNIT_REASON="could not read FragmentPath of $SERVICE from systemd"
     return 1
   fi
-  for f in "${paths[@]}"; do
+  if [[ "$UNIT_PROP" != /* || "$UNIT_PROP" == *$'\n'* ]]; then
+    GATE_UNIT_REASON="systemd reports no usable FragmentPath for $SERVICE ('$UNIT_PROP')"
+    return 1
+  fi
+  UNIT_FRAGMENT="$UNIT_PROP"
+  if ! unit_prop DropInPaths; then
+    GATE_UNIT_REASON="could not read DropInPaths of $SERVICE from systemd"
+    return 1
+  fi
+  read -ra UNIT_DROPINS <<<"$UNIT_PROP"
+  for f in ${UNIT_DROPINS[@]+"${UNIT_DROPINS[@]}"}; do
+    if [[ "$f" != /*.conf ]]; then
+      GATE_UNIT_REASON="systemd reports DropInPaths for $SERVICE that cannot be parsed ('$UNIT_PROP')"
+      return 1
+    fi
+  done
+  if [[ "$UNIT_PROP" == *$'\n'* ]]; then
+    GATE_UNIT_REASON="systemd reports DropInPaths for $SERVICE that cannot be parsed (several lines)"
+    return 1
+  fi
+}
+# The *.conf drop-ins on disk for the unit, as systemd would find them on a daemon-reload:
+# in <dir>/<unit>.service.d/, <dir>/<prefix>-.service.d/ (the unit name cut at each dash)
+# and <dir>/service.d/ of each unit directory ($SYSTEMD_DIR stands for /etc/systemd/system;
+# /lib/systemd/system too unless /lib is a link), the first of a name in that order
+# winning, a link to /dev/null masking it. They must be exactly the loaded DropInPaths:
+# systemd caches which directories exist, so a drop-in in a directory created since the
+# last reload is not seen by NeedDaemonReload, and not loaded. 1 and GATE_UNIT_REASON when not.
+dropins_current() {
+  local d f b name pre unit="${SERVICE%.service}" disk loaded
+  local -a roots=(/etc/systemd/system.control /run/systemd/system.control /run/systemd/transient
+    /run/systemd/generator.early "$SYSTEMD_DIR" /etc/systemd/system.attached /run/systemd/system
+    /run/systemd/system.attached /run/systemd/generator /usr/local/lib/systemd/system /usr/lib/systemd/system)
+  local -a names=("$unit.service.d") found=()
+  local -A seen=()
+  [[ -L /lib ]] || roots+=(/lib/systemd/system)
+  roots+=(/run/systemd/generator.late)
+  pre="$unit"
+  while [[ "$pre" == *-* ]]; do
+    pre="${pre%-*}"
+    names+=("$pre-.service.d")
+  done
+  names+=(service.d)
+  for name in "${names[@]}"; do
+    for d in "${roots[@]}"; do
+      [[ -d "$d/$name" ]] || continue
+      for f in "$d/$name"/*.conf; do
+        [[ -e "$f" || -L "$f" ]] || continue
+        b="${f##*/}"
+        [[ -z "${seen[$b]:-}" ]] || continue
+        seen[$b]=1
+        [[ -L "$f" && "$(readlink -- "$f")" == /dev/null ]] && continue
+        found+=("$f")
+      done
+    done
+  done
+  disk="$(printf '%s\n' ${found[@]+"${found[@]}"} | sort | paste -sd ' ')"
+  loaded="$(printf '%s\n' ${UNIT_DROPINS[@]+"${UNIT_DROPINS[@]}"} | sort | paste -sd ' ')"
+  if [[ "$disk" != "$loaded" ]]; then
+    GATE_UNIT_REASON="its drop-ins on disk (${disk:-none}) are not the ones systemd has loaded (${loaded:-none}): run systemctl daemon-reload"
+    return 1
+  fi
+}
+gate_unit_lines() {
+  local f raw t acc phys n sect first bs w=$' \t'
+  GATE_LINES=() GATE_UNIT_REASON=""
+  for f in "$UNIT_FRAGMENT" ${UNIT_DROPINS[@]+"${UNIT_DROPINS[@]}"}; do
     if [[ ! -f "$f" || ! -r "$f" ]]; then
       GATE_UNIT_REASON="its unit file $f cannot be read"
       return 1
@@ -2223,11 +2425,17 @@ start_gate_ok() {
   want="${want//@JOURNAL@/"$JOURNAL"}"
   want="${want//@PERMIT@/"$START_FLAG"}"
   want="${want//@UPDATER@/"$OPS_BIN/auto-update.sh"}"
-  reload="$(svc show -p NeedDaemonReload --value "$SERVICE" 2>/dev/null || true)"
+  if ! unit_prop NeedDaemonReload; then
+    GATE_UNIT_REASON="could not read NeedDaemonReload of $SERVICE from systemd"
+    return 1
+  fi
+  reload="$UNIT_PROP"
   if [[ "$reload" != no ]]; then
     GATE_UNIT_REASON="systemd reports NeedDaemonReload=${reload:-unknown}: its unit files changed since they were loaded, run systemctl daemon-reload"
     return 1
   fi
+  unit_files || return 1
+  dropins_current || return 1
   gate_unit_lines || return 1
   if ((${#GATE_LINES[@]} != 1)); then
     GATE_UNIT_REASON="its unit files leave ${#GATE_LINES[@]} ExecCondition= lines in effect, not exactly one"
@@ -2253,10 +2461,9 @@ start_gate_ok() {
 # privileged ("+"). With jq: the JSON output (busctl --json=short). Without: busctl's plain
 # output must be exactly the one line it prints for that entry (strings in double quotes,
 # '"' escaped as \"), then the 7 numbers. Any read or parse failure: refused.
-bus() { busctl --system "$@" 9>&-; }
 loaded_gate_ok() { # WANT; 1 and GATE_UNIT_REASON when not
   local want="$1" unit="$SERVICE" out path verdict esc pre rest num=' -?[0-9]+' jq=0
-  local m=org.freedesktop.systemd1 ok_path='^/org/freedesktop/systemd1/unit/[A-Za-z0-9_]+$'
+  local m=org.freedesktop.systemd1
   [[ "$unit" == *.service ]] || unit="$unit.service"
   GATE_UNIT_REASON="systemd has not loaded exactly that gate (D-Bus ExecConditionEx of $unit"
   if [[ "$want" == *[\'\\]* || -n "$(printf '%s' "$want" | LC_ALL=C tr -d ' -~')" ]]; then
@@ -2268,19 +2475,11 @@ loaded_gate_ok() { # WANT; 1 and GATE_UNIT_REASON when not
     return 1
   fi
   command -v jq >/dev/null 2>&1 && jq=1
-  if ((jq)); then
-    out="$(bus --json=short call "$m" /org/freedesktop/systemd1 "$m.Manager" GetUnit s "$unit" 2>/dev/null)" &&
-      path="$(printf '%s' "$out" | jq -r 'if type == "object" and .type == "o" and (.data | type) == "array" and (.data | length) == 1 and (.data[0] | type) == "string" then .data[0] else error("not one object path") end' 2>/dev/null)" ||
-      path=""
-  else
-    out="$(bus call "$m" /org/freedesktop/systemd1 "$m.Manager" GetUnit s "$unit" 2>/dev/null)" || out=""
-    path=""
-    [[ "$out" =~ ^o\ \"([^\"]*)\"$ ]] && path="${BASH_REMATCH[1]}"
-  fi
-  if [[ ! "$path" =~ $ok_path ]]; then
+  if ! unit_object_path; then
     GATE_UNIT_REASON+=": could not read its object path with busctl call GetUnit)"
     return 1
   fi
+  path="$UNIT_OBJ"
   if ((jq)); then
     if ! out="$(bus --json=short get-property "$m" "$path" "$m.Service" ExecConditionEx 2>/dev/null)"; then
       GATE_UNIT_REASON+=": busctl get-property failed)"
@@ -2316,8 +2515,8 @@ loaded_gate_ok() { # WANT; 1 and GATE_UNIT_REASON when not
     return 1
   fi
 }
-start_gate_ok ||
-  preflight_fail units "the app unit $SERVICE has no current start gate ($GATE_UNIT_REASON): it needs exactly one ExecCondition= in effect, run as root (\"+\"), that is the one-line gate of deploy/price-checker.service.example (${START_GATE_MARK%;}) byte for byte, with the paths $SHARED_STATE, $JOURNAL, $START_FLAG and $OPS_BIN/auto-update.sh (an older, edited or extra gate must be replaced or removed, then systemctl daemon-reload)"
+START_GATE_FIX="it needs exactly one ExecCondition= in effect, run as root (\"+\"), that is the one-line gate of deploy/price-checker.service.example (${START_GATE_MARK%;}) byte for byte, with the paths $SHARED_STATE, $JOURNAL, $START_FLAG and $OPS_BIN/auto-update.sh (an older, edited or extra gate must be replaced or removed, then systemctl daemon-reload)"
+start_gate_ok || preflight_fail units "the app unit $SERVICE has no current start gate ($GATE_UNIT_REASON): $START_GATE_FIX"
 if [[ "$DRY_RUN" == 0 ]]; then
   # Leftovers of an interrupted build, and a stale copy of the target (neither current nor
   # previous): removed before the disk check, which would count them.
@@ -2374,7 +2573,7 @@ probe_healthy || preflight_fail unhealthy "the app is not healthy before the upd
 # gate in /api/health from 1.3.0 on; a release before 1.3.0 reports none), and in the
 # environment the unit gives the next start (checked again right before the new release
 # starts; its own report, paused, is required while it is verified).
-GATE_FIX="set Environment=SYNC_PAUSE_FILE=$SYNC_PAUSE_FILE in the unit, see deploy/price-checker.service.example, and remove every SYNC_PAUSE_ line from .env and other environment files, comments included; docs/on-prem-deployment.md, Syncs during a switch"
+GATE_FIX="set Environment=SYNC_PAUSE_FILE=$SYNC_PAUSE_FILE and Environment=SYNC_PAUSE_JOURNAL=$JOURNAL in the unit, see deploy/price-checker.service.example, and remove every SYNC_PAUSE_ line from .env and other environment files, comments included; docs/on-prem-deployment.md, Syncs during a switch"
 if ver_ge "$FROM" "$FIRST_VERSIONED_TAG" || [[ -n "$PROBE_GATE" ]]; then
   gate_matches || preflight_fail sync-gate "$GATE_REASON; syncs would not be paused during the switch ($GATE_FIX)"
 fi
