@@ -215,7 +215,8 @@ START_GATE_MARK="g=price-checker-start-gate-v2;"
 # That gate's script, exactly as deploy/price-checker.service.example has it (and as systemd
 # stores it: "$$" becomes "$" only when it runs), with @STATE@ (shared/state), @JOURNAL@,
 # @PERMIT@ (UPDATER_START_FLAG) and @UPDATER@ ($OPS_BIN/auto-update.sh) for the paths.
-# The preflight compares the loaded gate with it; keep the two in step.
+# The preflight compares the unit's gate line (byte for byte, one line) and the loaded gate
+# with it; keep the two in step.
 # shellcheck disable=SC2016 # literal: the unit's script, not expanded here
 START_GATE_TEMPLATE='g=price-checker-start-gate-v2; s=@STATE@; j=@JOURNAL@; p=@PERMIT@; u=@UPDATER@; ls "$$s" >/dev/null 2>&1 || exit 1; [ -e "$$j" ] || [ -L "$$j" ] || exit 0; [ -f "$$p" ] || exit 1; pid=$$(sed -n "s/^PID=//p" "$$p"); st=$$(sed -n "s/^START=//p" "$$p"); case "$$pid" in ""|*[!0-9]*) ;; *) [ -n "$$st" ] && [ "$$(sed -n "s/.*) //p" /proc/$$pid/stat 2>/dev/null | cut -d " " -f 20)" = "$$st" ] && grep -qzxF -- "$$u" /proc/$$pid/cmdline 2>/dev/null && exit 0 ;; esac; h=$$(sed -n "s/^HELD_JOURNAL_SHA256=//p" "$$p"); [ -n "$$h" ] && [ "$$(sha256sum <"$$j" | cut -c 1-64)" = "$$h" ] && exit 0; exit 1'
 CRON_ALLOW="${CRON_ALLOW:-/etc/cron.allow}" CRON_DENY="${CRON_DENY:-/etc/cron.deny}"
@@ -543,10 +544,10 @@ touch_flags() {
 # while it exists the app keeps syncs paused.
 J_KIND="" J_FROM="" J_TO="" J_SHA="" J_PRE_COPY="" J_PRE_SIZE="" J_PRE_SHA256="" J_PRE_SCHEMA=""
 J_STAGED="" J_ASIDE="" J_PHASE="" J_REASON="" J_UPDATED=""
-# BOOT_ID: the boot of the run that wrote the journal last. MAINPID, NRESTARTS: the restart
-# watch baseline of that run's last start of the app (see "Restart watch"); empty while it
-# has the app stopped.
-J_BOOT_ID="" J_MAINPID="" J_NRESTARTS=""
+# BOOT_ID: the boot of the run that wrote the journal last. MAINPID, NRESTARTS,
+# PRESTART_NRESTARTS: the restart watch baseline of that run's last start of the app (see
+# "Restart watch"); empty while it has the app stopped.
+J_BOOT_ID="" J_MAINPID="" J_NRESTARTS="" J_PRESTART=""
 journal_write() { # PHASE: J_PHASE changes only when the phase is on disk
   local tmp="$JOURNAL.tmp-$$"
   if [[ -n "$NON_ROOT_TEST" && "${AUTO_UPDATE_TEST_JOURNAL_FAIL_AT:-}" == "$1" ]]; then
@@ -554,10 +555,10 @@ journal_write() { # PHASE: J_PHASE changes only when the phase is on disk
     return 1
   fi
   if {
-    printf 'KIND=%s\nFROM=%s\nTO=%s\nSHA=%s\nPRE_COPY=%s\nPRE_SIZE=%s\nPRE_SHA256=%s\nPRE_SCHEMA=%s\nSTAGED=%s\nASIDE=%s\nPHASE=%s\nREASON=%s\nBOOT_ID=%s\nMAINPID=%s\nNRESTARTS=%s\nPID=%s\nUPDATED=%s\n' \
+    printf 'KIND=%s\nFROM=%s\nTO=%s\nSHA=%s\nPRE_COPY=%s\nPRE_SIZE=%s\nPRE_SHA256=%s\nPRE_SCHEMA=%s\nSTAGED=%s\nASIDE=%s\nPHASE=%s\nREASON=%s\nBOOT_ID=%s\nMAINPID=%s\nNRESTARTS=%s\nPRESTART_NRESTARTS=%s\nPID=%s\nUPDATED=%s\n' \
       "$J_KIND" "$J_FROM" "$J_TO" "$J_SHA" "$J_PRE_COPY" "$J_PRE_SIZE" "$J_PRE_SHA256" "$J_PRE_SCHEMA" \
       "$J_STAGED" "$J_ASIDE" "$1" "$(printf '%s' "$J_REASON" | tr -d '\n\r' | cut -c 1-300)" \
-      "$CUR_BOOT_ID" "$J_MAINPID" "$J_NRESTARTS" "$$" "$(date '+%F %T %z')" >"$tmp" &&
+      "$CUR_BOOT_ID" "$J_MAINPID" "$J_NRESTARTS" "$J_PRESTART" "$$" "$(date '+%F %T %z')" >"$tmp" &&
       chmod 600 -- "$tmp" && sync -- "$tmp" && mv -f -- "$tmp" "$JOURNAL" && sync -- "$SHARED_STATE"
   } 2>/dev/null; then
     J_PHASE="$1"
@@ -599,15 +600,17 @@ phase_rank() {
 }
 journal_read() { # parse and validate; returns 1 when the journal is unusable
   local KIND="" FROM="" TO="" SHA="" PRE_COPY="" PRE_SIZE="" PRE_SHA256="" PRE_SCHEMA="" STAGED="" ASIDE=""
-  local PHASE="" REASON="" UPDATED="" BOOT_ID="" MAINPID="" NRESTARTS=""
+  local PHASE="" REASON="" UPDATED="" BOOT_ID="" MAINPID="" NRESTARTS="" PRESTART_NRESTARTS=""
   parse_kv "$JOURNAL" 0 KIND FROM TO SHA PRE_COPY PRE_SIZE PRE_SHA256 PRE_SCHEMA STAGED ASIDE PHASE REASON UPDATED \
-    BOOT_ID MAINPID NRESTARTS
+    BOOT_ID MAINPID NRESTARTS PRESTART_NRESTARTS
   J_KIND="$KIND" J_FROM="$FROM" J_TO="$TO" J_SHA="$SHA" J_PRE_COPY="$PRE_COPY" J_PRE_SIZE="$PRE_SIZE"
   J_PRE_SHA256="$PRE_SHA256" J_PRE_SCHEMA="$PRE_SCHEMA" J_STAGED="$STAGED" J_ASIDE="$ASIDE"
   J_PHASE="$PHASE" J_REASON="$REASON" J_UPDATED="$UPDATED"
-  J_BOOT_ID="$BOOT_ID" J_MAINPID="$MAINPID" J_NRESTARTS="$NRESTARTS"
+  J_BOOT_ID="$BOOT_ID" J_MAINPID="$MAINPID" J_NRESTARTS="$NRESTARTS" J_PRESTART="$PRESTART_NRESTARTS"
   [[ -z "$J_BOOT_ID" || "$J_BOOT_ID" =~ ^[0-9a-f-]{36}$ ]] || return 1
-  [[ -z "$J_MAINPID$J_NRESTARTS" || ("$J_MAINPID" =~ ^[1-9][0-9]*$ && "$J_NRESTARTS" =~ ^[0-9]+$) ]] || return 1
+  # (A baseline without its pre-start count is incomplete: a resume in the same boot rolls back.)
+  [[ -z "$J_MAINPID$J_NRESTARTS$J_PRESTART" || ("$J_MAINPID" =~ ^[1-9][0-9]*$ && "$J_NRESTARTS" =~ ^[0-9]+$ &&
+    "$J_PRESTART" =~ ^[0-9]*$) ]] || return 1
   [[ "$J_KIND" == update || "$J_KIND" == manual ]] || return 1
   [[ "$J_FROM" =~ $TAG_RE && "$J_TO" =~ $TAG_RE && "$J_FROM" != "$J_TO" ]] || return 1
   (($(phase_rank "$J_PHASE") > 0)) || return 1
@@ -675,14 +678,18 @@ gate_matches() {
 # environment: Environment= (unit and drop-ins, as loaded, later wins), then each
 # EnvironmentFile= in order (later wins; parsed with parse_kv, as .env is), then
 # UnsetEnvironment=; the journal defaults as in the app. An empty assignment (KEY=) sets
-# the key to empty, as in systemd: an empty SYNC_PAUSE_FILE turns the gate off. It fails
-# closed: an environment file line that names SYNC_PAUSE_FILE or SYNC_PAUSE_JOURNAL but is
-# not a plain KEY=VALUE assignment (which systemd might read differently), an unreadable
-# environment file, an EnvironmentFile= with glob characters (*?[; systemd expands them),
-# or a quoted Environment= entry for them counts as "not our gate". Used by the preflight
-# and right before the new release is started: a release must never start with a gate that
-# is off or watches other paths, since it would take syncs that a rollback then loses.
-# GATE_REASON says why not.
+# the key to empty, as in systemd: an empty SYNC_PAUSE_FILE turns the gate off, and an
+# empty SYNC_PAUSE_JOURNAL is refused too (set but empty is not our journal). It fails
+# closed: an environment file with SYNC_PAUSE_ on a line that is not a comment, and with a
+# quote (" or ') on such a line or a line ending in a backslash anywhere (systemd reads a
+# quoted value, or a continued line, across lines, so a SYNC_PAUSE_ line may be part of
+# another value), or with a line that names SYNC_PAUSE_FILE or SYNC_PAUSE_JOURNAL but is
+# not a plain KEY=VALUE assignment, an unreadable environment file, an EnvironmentFile=
+# with glob characters (*?[; systemd expands them), or a quoted Environment= entry for
+# them counts as "not our gate". Used by the preflight, right before the switch, right
+# before the new release is started and before a verified one is restarted: a release
+# must never start with a gate that is off or watches other paths, since it would take
+# syncs that a rollback then loses. GATE_REASON says why not.
 env_file_gate() { # FILE: "F<SYNC_PAUSE_FILE>" / "J<SYNC_PAUSE_JOURNAL>" for each key the file assigns (empty included)
   # parse_kv sets the keys it reads (locals here). The sentinel, a newline, is no value a
   # line can give, so a key still holding it was not assigned.
@@ -693,13 +700,13 @@ env_file_gate() { # FILE: "F<SYNC_PAUSE_FILE>" / "J<SYNC_PAUSE_JOURNAL>" for eac
 }
 unit_gate_matches() {
   local -a kvs=()
-  local kv f line flag="" journal="" odd=""
+  local kv f line flag="" journal="" odd="" flag_set=0 journal_set=0
   GATE_REASON=""
   read -ra kvs <<<"$(svc show -p Environment --value "$SERVICE" 2>/dev/null)"
   for kv in ${kvs[@]+"${kvs[@]}"}; do
     case "$kv" in
-      SYNC_PAUSE_FILE=*) flag="${kv#*=}" ;;
-      SYNC_PAUSE_JOURNAL=*) journal="${kv#*=}" ;;
+      SYNC_PAUSE_FILE=*) flag="${kv#*=}" flag_set=1 ;;
+      SYNC_PAUSE_JOURNAL=*) journal="${kv#*=}" journal_set=1 ;;
       *SYNC_PAUSE_FILE=* | *SYNC_PAUSE_JOURNAL=*) odd="a quoted Environment= entry ($kv)" ;;
     esac
   done
@@ -719,38 +726,48 @@ unit_gate_matches() {
       odd="EnvironmentFile $f cannot be read"
       continue
     fi
-    # Only what both parsers read the same way counts: an unquoted path, no line
-    # continuation anywhere in a file that names the keys (quotes, escapes and "\"
-    # continuations are where systemd's parser and parse_kv could differ).
-    if grep -Eq 'SYNC_PAUSE_(FILE|JOURNAL)' -- "$f"; then
-      if grep -Ev '^[[:space:]]*(#|;|$)' -- "$f" | grep -E 'SYNC_PAUSE_(FILE|JOURNAL)' |
+    # Only what both parsers read the same way counts: unquoted paths, and no quote or line
+    # continuation in a file that sets SYNC_PAUSE_ keys (systemd reads a quoted value, e.g.
+    # FOO="x, and a "\" continuation across lines, so a SYNC_PAUSE_ line inside one is part
+    # of FOO, not an assignment; parse_kv reads line by line). A carriage return ends a
+    # line for systemd, not for grep. Mentions only in comment lines set nothing either way.
+    if LC_ALL=C grep -q 'SYNC_PAUSE_' -- "$f" && LC_ALL=C grep -q $'\r' -- "$f"; then
+      odd="EnvironmentFile $f mentions SYNC_PAUSE_ and has carriage returns (systemd ends a line there)"
+    elif grep -Ev '^[[:space:]]*[#;]' -- "$f" | grep -q 'SYNC_PAUSE_'; then
+      if grep -Ev '^[[:space:]]*[#;]' -- "$f" | grep -q "[\"']"; then
+        odd="EnvironmentFile $f sets SYNC_PAUSE_ keys and has a quote (\" or ') outside a comment: systemd reads a quoted value across lines, so which SYNC_PAUSE_ lines it applies cannot be checked (drop the quotes there, or move SYNC_PAUSE_FILE to Environment= in the unit)"
+      elif grep -q '\\$' -- "$f"; then
+        odd="EnvironmentFile $f sets SYNC_PAUSE_ keys and has a line ending in a backslash: systemd joins it with the next line, so which SYNC_PAUSE_ lines it applies cannot be checked"
+      elif grep -Ev '^[[:space:]]*(#|;|$)' -- "$f" | grep -E 'SYNC_PAUSE_(FILE|JOURNAL)' |
         grep -Eqv '^[[:space:]]*SYNC_PAUSE_(FILE|JOURNAL)=[A-Za-z0-9_./@:+-]*[[:space:]]*$'; then
         odd="a line in $f names SYNC_PAUSE_FILE or SYNC_PAUSE_JOURNAL but is not a plain KEY=VALUE assignment (unquoted path)"
-      elif grep -q '\\$' -- "$f"; then
-        odd="$f names SYNC_PAUSE_FILE or SYNC_PAUSE_JOURNAL and continues a line with a trailing backslash"
       fi
     fi
     while IFS= read -r line; do
       case "$line" in
-        F*) flag="${line#F}" ;;
-        J*) journal="${line#J}" ;;
+        F*) flag="${line#F}" flag_set=1 ;;
+        J*) journal="${line#J}" journal_set=1 ;;
       esac
     done < <(env_file_gate "$f")
   done < <(svc show -p EnvironmentFiles --value "$SERVICE" 2>/dev/null)
   read -ra kvs <<<"$(svc show -p UnsetEnvironment --value "$SERVICE" 2>/dev/null)"
   for kv in ${kvs[@]+"${kvs[@]}"}; do
     case "$kv" in
-      SYNC_PAUSE_FILE | "SYNC_PAUSE_FILE=$flag") flag="" ;;
-      SYNC_PAUSE_JOURNAL | "SYNC_PAUSE_JOURNAL=$journal") journal="" ;;
+      SYNC_PAUSE_FILE | "SYNC_PAUSE_FILE=$flag") flag="" flag_set=0 ;;
+      SYNC_PAUSE_JOURNAL | "SYNC_PAUSE_JOURNAL=$journal") journal="" journal_set=0 ;;
     esac
   done
   flag="$(printf '%s' "$flag" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
   journal="$(printf '%s' "$journal" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-  [[ -n "$flag" && -z "$journal" ]] && journal="$(dirname -- "$flag")/switch-in-progress"
+  [[ -n "$flag" && "$journal_set" == 0 ]] && journal="$(dirname -- "$flag")/switch-in-progress"
   if [[ -n "$odd" ]]; then
     GATE_REASON="the environment $SERVICE starts with cannot be checked: $odd"
+  elif [[ -z "$flag" && "$flag_set" == 1 ]]; then
+    GATE_REASON="$SERVICE would start with its sync gate off (SYNC_PAUSE_FILE is set but empty in its environment)"
   elif [[ -z "$flag" ]]; then
     GATE_REASON="$SERVICE would start with its sync gate off (SYNC_PAUSE_FILE is not set in its environment)"
+  elif [[ -z "$journal" ]]; then
+    GATE_REASON="$SERVICE would start with SYNC_PAUSE_JOURNAL set but empty in its environment (leave it out, or set it to $JOURNAL)"
   elif [[ "$flag" != "$SYNC_PAUSE_FILE" || "$journal" != "$JOURNAL" ]]; then
     GATE_REASON="$SERVICE would start with its sync gate on flag '$flag' and journal '$journal', not $SYNC_PAUSE_FILE and $JOURNAL"
   fi
@@ -776,15 +793,19 @@ version_matches() {
   fi
 }
 
-# Restart watch: the unit's MainPID and NRestarts as systemd reports them right after the
-# start (start_app), with the boot id. Restart= brings a crashed release back within
-# RestartSec, possibly between two probes; any change before the release counts as verified
-# means it crashed (or was restarted) and fails the verification. No baseline (systemd did
-# not report both, or no running MainPID right after the start) fails it too. While the
-# journal exists the baseline is also written into it: a resume in the same boot compares
-# the unit against it before it does anything (resume_baseline_ok); after a reboot the
-# resume's own start sets a new one.
-START_MAINPID="" START_NRESTARTS="" RECORD_REASON=""
+# Restart watch: the unit's NRestarts right before the start (start_app), and its MainPID
+# and NRestarts right after it, with the boot id. Restart= brings a crashed release back
+# within RestartSec, possibly between two probes or before the first read; any change
+# before the release counts as verified means it crashed (or was restarted) and fails the
+# verification. Right after the start NRestarts must be 0 (an explicit start resets the
+# counter) or, for a start of a process already running, unchanged with the same MainPID:
+# anything else is a restart between the start and the first read, or cannot be told from
+# one. No baseline (systemd did not report the values, or no running MainPID right after
+# the start) fails it too. While the journal exists the baseline (with the pre-start count)
+# is also written into it: a resume in the same boot compares the unit against it before
+# it does anything and rolls back when it is missing or incomplete (resume_baseline_ok);
+# after a reboot the resume's own start sets a new one.
+START_MAINPID="" START_NRESTARTS="" START_PRESTART="" PRESTART_PID="" PRESTART_NR="" RECORD_REASON=""
 unit_pid_restarts() { # prints "MAINPID NRESTARTS"; 1 when systemd does not report both
   local pid nr
   pid="$(svc show -p MainPID --value "$SERVICE" 2>/dev/null)" || return 1
@@ -792,14 +813,26 @@ unit_pid_restarts() { # prints "MAINPID NRESTARTS"; 1 when systemd does not repo
   [[ "$pid" =~ ^[0-9]+$ && "$nr" =~ ^[0-9]+$ ]] || return 1
   echo "$pid $nr"
 }
-restart_watch_record() { # 1 (and no baseline) when systemd reports no running MainPID
+restart_watch_prestart() { # right before the start; empty values when systemd does not report them
   local v
-  START_MAINPID="" START_NRESTARTS=""
+  PRESTART_PID="" PRESTART_NR=""
+  v="$(unit_pid_restarts)" || return 0
+  PRESTART_PID="${v% *}" PRESTART_NR="${v#* }"
+}
+restart_watch_record() { # 1 (and no baseline) when there is none to trust (see above)
+  local v
+  START_MAINPID="" START_NRESTARTS="" START_PRESTART=""
+  RECORD_REASON="could not read NRestarts of $SERVICE from systemd right before the start"
+  [[ -n "$PRESTART_NR" ]] || return 1
   RECORD_REASON="could not read MainPID and NRestarts of $SERVICE from systemd right after the start"
   v="$(unit_pid_restarts)" || return 1
   RECORD_REASON="$SERVICE had no running MainPID right after the start (MainPID ${v% *}, NRestarts ${v#* })"
   [[ "${v% *}" != 0 ]] || return 1
-  START_MAINPID="${v% *}" START_NRESTARTS="${v#* }" RECORD_REASON=""
+  if [[ "${v#* }" != 0 && ! ("${v#* }" == "$PRESTART_NR" && "${v% *}" == "$PRESTART_PID") ]]; then
+    RECORD_REASON="$SERVICE restarted between the start and the first read of its restart count (NRestarts $PRESTART_NR before the start, ${v#* } after it; MainPID ${PRESTART_PID} -> ${v% *}): it crashed or was restarted"
+    return 1
+  fi
+  START_MAINPID="${v% *}" START_NRESTARTS="${v#* }" START_PRESTART="$PRESTART_NR" RECORD_REASON=""
 }
 restart_watch_ok() { # sets VERIFY_REASON when the app restarted since the start
   local v
@@ -977,7 +1010,7 @@ journal_note() { # for the alerts: is the journal there (and syncs paused)?
 stop_service() {
   permit_remove
   if svc stop "$SERVICE" && ! svc is-active --quiet "$SERVICE"; then
-    J_MAINPID="" J_NRESTARTS="" # no start to watch any more (written with the next phase)
+    J_MAINPID="" J_NRESTARTS="" J_PRESTART="" # no start to watch any more (written with the next phase)
     return 0
   fi
   log "WARNING: could not stop $SERVICE (or it is still active)"
@@ -989,19 +1022,20 @@ stop_service() {
 # failed. Health is judged by the verification that follows, which also watches MainPID
 # and NRestarts as recorded here (restart watch).
 start_app() {
-  START_MAINPID="" START_NRESTARTS="" RECORD_REASON="systemctl start failed"
+  START_MAINPID="" START_NRESTARTS="" START_PRESTART="" RECORD_REASON="systemctl start failed"
   permit_write || log "WARNING: the unit's ExecCondition= may skip this start"
+  restart_watch_prestart
   svc start "$SERVICE" || return 1
   restart_watch_record || log "WARNING: $RECORD_REASON; its verification fails"
   # The baseline goes into the journal (same phase), for a resume in this boot. For the
   # release an update starts (started, verified) a baseline that is not on disk fails
   # the verification: a resume could not tell whether it restarted in between.
   if [[ -e "$JOURNAL" && -n "$J_PHASE" ]]; then
-    J_MAINPID="$START_MAINPID" J_NRESTARTS="$START_NRESTARTS"
+    J_MAINPID="$START_MAINPID" J_NRESTARTS="$START_NRESTARTS" J_PRESTART="$START_PRESTART"
     if [[ "$J_KIND" == update && ("$J_PHASE" == started || "$J_PHASE" == verified) ]] &&
       { [[ -z "$CUR_BOOT_ID" ]] || ! journal_write "$J_PHASE"; }; then
       RECORD_REASON="could not write the restart watch baseline (with the boot id) into the switch journal"
-      START_MAINPID="" START_NRESTARTS=""
+      START_MAINPID="" START_NRESTARTS="" START_PRESTART=""
     elif [[ "$J_KIND" != update || ("$J_PHASE" != started && "$J_PHASE" != verified) ]]; then
       journal_write "$J_PHASE" || log "WARNING: could not write the restart watch baseline into the switch journal"
     fi
@@ -1646,9 +1680,10 @@ resume_committed() {
 # TO was started by the interrupted run (phase started or verified): in the same boot, the
 # unit must still run the process that start started (the journal's baseline: MainPID and
 # NRestarts unchanged). A crash restart or a stop in between fails the release, and so does
-# a running app with no baseline to compare with (the run died before it was written) or
-# no way to tell. After a reboot there is nothing to compare: the resume's own start sets a
-# new baseline. BASELINE_REASON says why not.
+# a missing or incomplete baseline (the run died before it was on disk), whatever runs
+# now, or no way to tell: ambiguity rolls back, it never commits. After a reboot there is
+# nothing to compare: the resume's own start sets a new baseline. BASELINE_REASON says why
+# not.
 resume_baseline_ok() {
   local v
   BASELINE_REASON=""
@@ -1664,14 +1699,9 @@ resume_baseline_ok() {
     BASELINE_REASON="could not read MainPID and NRestarts of $SERVICE from systemd to compare with the interrupted run's restart watch baseline"
     return 1
   fi
-  if [[ -z "$J_MAINPID" ]]; then
-    # Died before the baseline was on disk: harmless only if nothing runs now (TO's start
-    # never happened, or ended); a running process could be a crash restart.
-    if [[ "${v% *}" == 0 ]]; then
-      log "restart watch: no baseline from the interrupted run and $SERVICE is not running: $TO is started again and that start is watched"
-      return 0
-    fi
-    BASELINE_REASON="$SERVICE runs (MainPID ${v% *}) but the interrupted run left no restart watch baseline for $TO (phase $J_PHASE): it is unknown whether it crashed or restarted since"
+  if [[ -z "$J_MAINPID" || -z "$J_NRESTARTS" || -z "$J_PRESTART" ]] ||
+    [[ "$J_NRESTARTS" != 0 && "$J_NRESTARTS" != "$J_PRESTART" ]]; then
+    BASELINE_REASON="the interrupted run left no complete restart watch baseline for $TO (phase $J_PHASE; MainPID ${J_MAINPID:-none}, NRestarts ${J_NRESTARTS:-none}, ${J_PRESTART:-none} before its start; now MainPID ${v% *}, NRestarts ${v#* }): it is unknown whether it crashed or restarted since"
     return 1
   fi
   if [[ "$v" != "$J_MAINPID $J_NRESTARTS" ]]; then
@@ -2120,32 +2150,117 @@ resume_state="$(svc is-enabled "$RESUME_UNIT.service" 2>/dev/null | head -n 1 ||
 if [[ "$resume_state" != enabled || ! -L "$SYSTEMD_DIR/multi-user.target.wants/$RESUME_UNIT.service" ]]; then
   preflight_fail units "$RESUME_UNIT.service is not enabled for boot (systemctl is-enabled: ${resume_state:-unknown}; $SYSTEMD_DIR/multi-user.target.wants/$RESUME_UNIT.service $([[ -L "$SYSTEMD_DIR/multi-user.target.wants/$RESUME_UNIT.service" ]] && echo exists || echo 'is missing')): sudo systemctl enable $RESUME_UNIT; see deploy/$RESUME_UNIT.service.example"
 fi
-# The app's start gate as systemd runs it (ExecConditionEx shows the flags): one entry that
-# runs /bin/sh as root ("+": flags=privileged, nothing else) with exactly this updater's
-# gate script: START_GATE_TEMPLATE with our state, journal, permit and updater paths,
-# compared whole (a run of blanks counts as one: systemd joins continuation lines with
-# blanks), so a gate that watches a lookalike path (switch-in-progress.bak) or was edited
-# is refused.
-gate_norm() { printf '%s' "$1" | tr -s ' \t' '  ' | sed 's/^ //; s/ $//'; }
+# The app's start gate: exactly one ExecCondition= in effect, and it is exactly this
+# updater's gate: "ExecCondition=+/bin/sh -c '<script>'" on one line, byte for byte, where
+# <script> is START_GATE_TEMPLATE with our state, journal, permit and updater paths, so a
+# gate that watches a lookalike path (switch-in-progress.bak), splits the script into
+# several arguments or was edited in any way is refused. Two views must agree:
+#  - the unit files (systemctl cat: the fragment, then each drop-in), read as systemd reads
+#    them (gate_unit_lines);
+#  - what systemd has loaded (ExecConditionEx): one entry, /bin/sh as root ("+":
+#    flags=privileged, nothing else) with exactly that argv (no daemon-reload pending).
+# GATE_UNIT_REASON says why not.
+# gate_unit_lines: the ExecCondition= lines in effect, from `systemctl cat`, per file as
+# systemd parses it: a UTF-8 BOM at the start of a file dropped; a comment line (# or ;)
+# skipped, also inside a continued line; a line ending in an odd number of backslashes
+# continued, its last backslash turned into a blank; a blank line, or the end of the file,
+# ends a continued line; only [Service] counts; "ExecCondition=" (empty) resets the list.
+# Sets GATE_LINES (each line stripped of blanks); 1 and GATE_UNIT_REASON when the text
+# cannot be read that way.
+gate_unit_line() { # one logical line; uses gate_unit_lines' sect
+  local l="$1" key val w=$' \t'
+  l="${l#"${l%%[!"$w"]*}"}"
+  l="${l%"${l##*[!"$w"]}"}"
+  case "$l" in
+    "" | [#\;]*) ;;
+    \[*) sect="${l#\[}" sect="${sect%\]}" ;;
+    .include*) GATE_UNIT_REASON="a unit file uses .include" ;;
+    *=*)
+      [[ "$sect" == Service ]] || return 0
+      key="${l%%=*}" val="${l#*=}"
+      key="${key%"${key##*[!"$w"]}"}"
+      val="${val#"${val%%[!"$w"]*}"}"
+      [[ "$key" == ExecCondition ]] || return 0
+      if [[ -z "$val" ]]; then GATE_LINES=(); else GATE_LINES+=("$l"); fi
+      ;;
+  esac
+}
+gate_unit_lines() {
+  local f raw t acc="" sect="" first=0 i=0 bs w=$' \t'
+  local -a paths=()
+  GATE_LINES=() GATE_UNIT_REASON=""
+  read -ra paths <<<"$(svc show -p FragmentPath --value "$SERVICE" 2>/dev/null) $(svc show -p DropInPaths --value "$SERVICE" 2>/dev/null)"
+  f="$(mktemp)"
+  if ((${#paths[@]} == 0)) || ! svc cat "$SERVICE" >"$f" 2>/dev/null; then
+    rm -f -- "$f"
+    GATE_UNIT_REASON="systemctl cat $SERVICE (or its FragmentPath and DropInPaths) failed"
+    return 1
+  fi
+  if LC_ALL=C grep -q $'\r' -- "$f" || [[ "$(tr -d '\000' <"$f" | wc -c)" != "$(wc -c <"$f")" ]]; then
+    rm -f -- "$f"
+    GATE_UNIT_REASON="its unit files contain a carriage return or a NUL byte (systemd ends a line there)"
+    return 1
+  fi
+  while IFS= read -r raw || [[ -n "$raw" ]]; do
+    if ((i < ${#paths[@]})) && [[ "$raw" == "# ${paths[i]}" ]]; then # systemctl cat: the next file
+      [[ -z "$acc" ]] || gate_unit_line "$acc"
+      acc="" sect="" first=1 i=$((i + 1))
+      continue
+    fi
+    if ((i == 0)); then
+      GATE_UNIT_REASON="systemctl cat $SERVICE does not start with its FragmentPath ${paths[0]}"
+      break
+    fi
+    if ((first)); then raw="${raw#$'\xef\xbb\xbf'}" first=0; fi
+    t="${raw#"${raw%%[!"$w"]*}"}"
+    [[ "$t" == [#\;]* ]] && continue
+    acc+="$raw"
+    bs="${acc##*[!\\]}"
+    if ((${#bs} % 2)); then
+      acc="${acc%\\} "
+      continue
+    fi
+    gate_unit_line "$acc"
+    acc=""
+  done <"$f"
+  rm -f -- "$f"
+  [[ -z "$acc" ]] || gate_unit_line "$acc"
+  if [[ -z "$GATE_UNIT_REASON" ]] && ((i != ${#paths[@]})); then
+    GATE_UNIT_REASON="systemctl cat $SERVICE does not show each of its files (${paths[*]})"
+  fi
+  [[ -z "$GATE_UNIT_REASON" ]]
+}
 start_gate_ok() {
-  local entry flags argv want="$START_GATE_TEMPLATE" head="{ path=/bin/sh ; argv[]="
+  local entry flags argv n=0 want="$START_GATE_TEMPLATE" head="{ path=/bin/sh ; argv[]="
   want="${want//@STATE@/"$SHARED_STATE"}"
   want="${want//@JOURNAL@/"$JOURNAL"}"
   want="${want//@PERMIT@/"$START_FLAG"}"
   want="${want//@UPDATER@/"$OPS_BIN/auto-update.sh"}"
-  want="$(gate_norm "/bin/sh -c $want")"
+  gate_unit_lines || return 1
+  if ((${#GATE_LINES[@]} != 1)); then
+    GATE_UNIT_REASON="its unit files leave ${#GATE_LINES[@]} ExecCondition= lines in effect, not exactly one"
+    return 1
+  fi
+  if [[ "${GATE_LINES[0]}" != "ExecCondition=+/bin/sh -c '$want'" ]]; then
+    GATE_UNIT_REASON="its ExecCondition= line is not exactly the gate line"
+    return 1
+  fi
+  GATE_UNIT_REASON="systemd has not loaded exactly that gate (systemctl daemon-reload pending?)"
   while IFS= read -r entry; do
-    [[ "$entry" == "$head"* ]] || continue
+    [[ "$entry" == "{ path="* ]] || continue
+    n=$((n + 1))
+    [[ "$entry" == "$head"* ]] || return 1
     argv="${entry#"$head"}"
     argv="${argv% ; flags=*}"
     flags="${entry##* ; flags=}"
     flags="${flags%% ;*}"
-    [[ "$flags" == privileged && "$(gate_norm "$argv")" == "$want" ]] && return 0
+    [[ "$flags" == privileged && "$argv" == "/bin/sh -c $want" ]] || return 1
   done < <(svc show -p ExecConditionEx --value "$SERVICE" 2>/dev/null | sed 's/{ path=/\n{ path=/g')
-  return 1
+  ((n == 1)) || return 1
+  GATE_UNIT_REASON=""
 }
 start_gate_ok ||
-  preflight_fail units "the app unit $SERVICE has no current start gate: an ExecCondition= run as root (\"+\") that is exactly the gate of deploy/price-checker.service.example (${START_GATE_MARK%;}) with the paths $SHARED_STATE, $JOURNAL, $START_FLAG and $OPS_BIN/auto-update.sh (an older or edited gate must be replaced, then systemctl daemon-reload)"
+  preflight_fail units "the app unit $SERVICE has no current start gate ($GATE_UNIT_REASON): it needs exactly one ExecCondition= in effect, run as root (\"+\"), that is the one-line gate of deploy/price-checker.service.example (${START_GATE_MARK%;}) byte for byte, with the paths $SHARED_STATE, $JOURNAL, $START_FLAG and $OPS_BIN/auto-update.sh (an older, edited or extra gate must be replaced or removed, then systemctl daemon-reload)"
 if [[ "$DRY_RUN" == 0 ]]; then
   # Leftovers of an interrupted build, and a stale copy of the target (neither current nor
   # previous): removed before the disk check, which would count them.
