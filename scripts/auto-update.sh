@@ -42,14 +42,15 @@
 #   6. preflight: tools, fs.protected_hardlinks=1, the build user (not root, not the app
 #      user; cron and at refuse its jobs: CRON_ALLOW/CRON_DENY, AT_ALLOW/AT_DENY), the
 #      resume unit enabled for boot ("enabled", linked in multi-user.target.wants), the
-#      app unit's current start gate (ExecCondition= run as root, with this version's mark,
-#      the journal, the permit, this updater's path and the hold check), leftovers of
+#      app unit's current start gate (ExecCondition= run as root, exactly the example
+#      unit's gate script with our journal, permit and updater paths), leftovers of
 #      interrupted builds removed, free disk on each filesystem (release + 2 x (database
 #      + WAL)), current health, and the sync gate: as the running app reports it in
 #      /api/health from 1.3.0 on (enabled, on the sha256 of our flag and journal paths),
 #      and as the unit's environment gives it to the next start (Environment=,
-#      EnvironmentFile=, UnsetEnvironment=; checked again before the new release starts).
-#      Alerts once per tag and reason.
+#      EnvironmentFile= (no globs; KEY= sets empty), UnsetEnvironment=; checked again
+#      before the new release starts).
+#      Alerts once per tag and reason (marked only once the webhook took it).
 #   7. build releases/<tag>.tmp as the build user (pricechecker-build, no access to
 #      shared/ or other releases), with a throwaway SQLITE_PATH and a per-build npm cache,
 #      under timeout --kill-after. Then, before root touches anything in it: every
@@ -70,7 +71,9 @@
 #      version (required from v1.3.0; older releases may report none) and the sync gate
 #      on our paths and paused (from v1.3.0), all from the process the start started:
 #      the unit's MainPID and NRestarts must not change (a crash that Restart= repaired
-#      between two probes fails it)
+#      between two probes fails it; no reading right after the start fails it too). That
+#      baseline is journalled with the boot id: a resume in the same boot rolls back a
+#      release that restarted since
 #  10. on failure: stop, switch back, stage the pre-update copy next to the database,
 #      quick_check and fsync it, move the failed database files aside (-wal/-shm first),
 #      rename the staged copy into place, fsync it and both directories (again on every
@@ -209,6 +212,12 @@ SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 # The app unit's start gate must carry this mark (deploy/price-checker.service.example):
 # an older gate is refused, since it lacks checks this updater relies on.
 START_GATE_MARK="g=price-checker-start-gate-v2;"
+# That gate's script, exactly as deploy/price-checker.service.example has it (and as systemd
+# stores it: "$$" becomes "$" only when it runs), with @STATE@ (shared/state), @JOURNAL@,
+# @PERMIT@ (UPDATER_START_FLAG) and @UPDATER@ ($OPS_BIN/auto-update.sh) for the paths.
+# The preflight compares the loaded gate with it; keep the two in step.
+# shellcheck disable=SC2016 # literal: the unit's script, not expanded here
+START_GATE_TEMPLATE='g=price-checker-start-gate-v2; s=@STATE@; j=@JOURNAL@; p=@PERMIT@; u=@UPDATER@; ls "$$s" >/dev/null 2>&1 || exit 1; [ -e "$$j" ] || [ -L "$$j" ] || exit 0; [ -f "$$p" ] || exit 1; pid=$$(sed -n "s/^PID=//p" "$$p"); st=$$(sed -n "s/^START=//p" "$$p"); case "$$pid" in ""|*[!0-9]*) ;; *) [ -n "$$st" ] && [ "$$(sed -n "s/.*) //p" /proc/$$pid/stat 2>/dev/null | cut -d " " -f 20)" = "$$st" ] && grep -qzxF -- "$$u" /proc/$$pid/cmdline 2>/dev/null && exit 0 ;; esac; h=$$(sed -n "s/^HELD_JOURNAL_SHA256=//p" "$$p"); [ -n "$$h" ] && [ "$$(sha256sum <"$$j" | cut -c 1-64)" = "$$h" ] && exit 0; exit 1'
 CRON_ALLOW="${CRON_ALLOW:-/etc/cron.allow}" CRON_DENY="${CRON_DENY:-/etc/cron.deny}"
 CRON_SPOOL_DIRS="${CRON_SPOOL_DIRS:-/var/spool/cron/crontabs /var/spool/cron/tabs /var/spool/cron}"
 AT_ALLOW="${AT_ALLOW:-/etc/at.allow}" AT_DENY="${AT_DENY:-/etc/at.deny}"
@@ -368,6 +377,10 @@ nothing_pending() {
 
 # --- Helpers ------------------------------------------------------------------------
 STAMP="$(date +%Y%m%d-%H%M%S)"
+# This boot (written into the switch journal: a resume tells a reboot from the same boot).
+CUR_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+if [[ -n "$NON_ROOT_TEST" && -n "${AUTO_UPDATE_TEST_BOOT_ID:-}" ]]; then CUR_BOOT_ID="$AUTO_UPDATE_TEST_BOOT_ID"; fi
+[[ "$CUR_BOOT_ID" =~ ^[0-9a-f-]{36}$ ]] || CUR_BOOT_ID=""
 TMP_ITEMS=()
 FLAG_SET=0
 SWITCH_ACTIVE=0 # 1 while a switch is in progress and no deliberate exit was taken
@@ -448,10 +461,12 @@ point_link() {
   return 0
 }
 
-send() { # MESSAGE TITLE TAGS PRIORITY; never fatal
+SEND_RC=0
+send() { # MESSAGE TITLE TAGS PRIORITY; never fatal. SEND_RC: 0 delivered, 2 no webhook, 1 failed
   local rc=0
   if [[ "${4:-}" == urgent ]]; then URGENT_SENT=1; fi
   notify_send "$@" || rc=$?
+  SEND_RC="$rc"
   case "$rc" in
     0) log "notification sent: $1" ;;
     2) log "ALERT_WEBHOOK_URL not set; not sending: $1" ;;
@@ -460,7 +475,9 @@ send() { # MESSAGE TITLE TAGS PRIORITY; never fatal
   return 0
 }
 
-# Send a failure alert once per (tag, reason key); again only when either changes.
+# Send a failure alert once per (tag, reason key); again only when either changes. Marked
+# as sent only once the webhook took it (2xx): a failed or timed-out POST is tried again
+# by the next run.
 alert_once() { # KEY MESSAGE TITLE TAGS PRIORITY
   local sig="${TO:--}|$1"
   shift
@@ -470,6 +487,10 @@ alert_once() { # KEY MESSAGE TITLE TAGS PRIORITY
     return 0
   fi
   send "$@"
+  if [[ "$SEND_RC" != 0 ]]; then
+    log "alert not delivered; the next run sends it again"
+    return 0
+  fi
   printf '%s\n' "$sig" >"$ALERTED_FILE" 2>/dev/null || log "WARNING: could not write $ALERTED_FILE"
   return 0
 }
@@ -522,6 +543,10 @@ touch_flags() {
 # while it exists the app keeps syncs paused.
 J_KIND="" J_FROM="" J_TO="" J_SHA="" J_PRE_COPY="" J_PRE_SIZE="" J_PRE_SHA256="" J_PRE_SCHEMA=""
 J_STAGED="" J_ASIDE="" J_PHASE="" J_REASON="" J_UPDATED=""
+# BOOT_ID: the boot of the run that wrote the journal last. MAINPID, NRESTARTS: the restart
+# watch baseline of that run's last start of the app (see "Restart watch"); empty while it
+# has the app stopped.
+J_BOOT_ID="" J_MAINPID="" J_NRESTARTS=""
 journal_write() { # PHASE: J_PHASE changes only when the phase is on disk
   local tmp="$JOURNAL.tmp-$$"
   if [[ -n "$NON_ROOT_TEST" && "${AUTO_UPDATE_TEST_JOURNAL_FAIL_AT:-}" == "$1" ]]; then
@@ -529,10 +554,10 @@ journal_write() { # PHASE: J_PHASE changes only when the phase is on disk
     return 1
   fi
   if {
-    printf 'KIND=%s\nFROM=%s\nTO=%s\nSHA=%s\nPRE_COPY=%s\nPRE_SIZE=%s\nPRE_SHA256=%s\nPRE_SCHEMA=%s\nSTAGED=%s\nASIDE=%s\nPHASE=%s\nREASON=%s\nPID=%s\nUPDATED=%s\n' \
+    printf 'KIND=%s\nFROM=%s\nTO=%s\nSHA=%s\nPRE_COPY=%s\nPRE_SIZE=%s\nPRE_SHA256=%s\nPRE_SCHEMA=%s\nSTAGED=%s\nASIDE=%s\nPHASE=%s\nREASON=%s\nBOOT_ID=%s\nMAINPID=%s\nNRESTARTS=%s\nPID=%s\nUPDATED=%s\n' \
       "$J_KIND" "$J_FROM" "$J_TO" "$J_SHA" "$J_PRE_COPY" "$J_PRE_SIZE" "$J_PRE_SHA256" "$J_PRE_SCHEMA" \
-      "$J_STAGED" "$J_ASIDE" "$1" "$(printf '%s' "$J_REASON" | tr -d '\n\r' | cut -c 1-300)" "$$" \
-      "$(date '+%F %T %z')" >"$tmp" &&
+      "$J_STAGED" "$J_ASIDE" "$1" "$(printf '%s' "$J_REASON" | tr -d '\n\r' | cut -c 1-300)" \
+      "$CUR_BOOT_ID" "$J_MAINPID" "$J_NRESTARTS" "$$" "$(date '+%F %T %z')" >"$tmp" &&
       chmod 600 -- "$tmp" && sync -- "$tmp" && mv -f -- "$tmp" "$JOURNAL" && sync -- "$SHARED_STATE"
   } 2>/dev/null; then
     J_PHASE="$1"
@@ -574,11 +599,15 @@ phase_rank() {
 }
 journal_read() { # parse and validate; returns 1 when the journal is unusable
   local KIND="" FROM="" TO="" SHA="" PRE_COPY="" PRE_SIZE="" PRE_SHA256="" PRE_SCHEMA="" STAGED="" ASIDE=""
-  local PHASE="" REASON="" UPDATED=""
-  parse_kv "$JOURNAL" 0 KIND FROM TO SHA PRE_COPY PRE_SIZE PRE_SHA256 PRE_SCHEMA STAGED ASIDE PHASE REASON UPDATED
+  local PHASE="" REASON="" UPDATED="" BOOT_ID="" MAINPID="" NRESTARTS=""
+  parse_kv "$JOURNAL" 0 KIND FROM TO SHA PRE_COPY PRE_SIZE PRE_SHA256 PRE_SCHEMA STAGED ASIDE PHASE REASON UPDATED \
+    BOOT_ID MAINPID NRESTARTS
   J_KIND="$KIND" J_FROM="$FROM" J_TO="$TO" J_SHA="$SHA" J_PRE_COPY="$PRE_COPY" J_PRE_SIZE="$PRE_SIZE"
   J_PRE_SHA256="$PRE_SHA256" J_PRE_SCHEMA="$PRE_SCHEMA" J_STAGED="$STAGED" J_ASIDE="$ASIDE"
   J_PHASE="$PHASE" J_REASON="$REASON" J_UPDATED="$UPDATED"
+  J_BOOT_ID="$BOOT_ID" J_MAINPID="$MAINPID" J_NRESTARTS="$NRESTARTS"
+  [[ -z "$J_BOOT_ID" || "$J_BOOT_ID" =~ ^[0-9a-f-]{36}$ ]] || return 1
+  [[ -z "$J_MAINPID$J_NRESTARTS" || ("$J_MAINPID" =~ ^[1-9][0-9]*$ && "$J_NRESTARTS" =~ ^[0-9]+$) ]] || return 1
   [[ "$J_KIND" == update || "$J_KIND" == manual ]] || return 1
   [[ "$J_FROM" =~ $TAG_RE && "$J_TO" =~ $TAG_RE && "$J_FROM" != "$J_TO" ]] || return 1
   (($(phase_rank "$J_PHASE") > 0)) || return 1
@@ -645,17 +674,22 @@ gate_matches() {
 # The sync gate the NEXT start of the app gets from its unit, as systemd builds the
 # environment: Environment= (unit and drop-ins, as loaded, later wins), then each
 # EnvironmentFile= in order (later wins; parsed with parse_kv, as .env is), then
-# UnsetEnvironment=; the journal defaults as in the app. It fails closed: an environment
-# file line that names SYNC_PAUSE_FILE or SYNC_PAUSE_JOURNAL but is not a plain KEY=VALUE
-# assignment (which systemd might read differently), an unreadable environment file, or a
-# quoted Environment= entry for them counts as "not our gate". Used by the preflight and
-# right before the new release is started: a release must never start with a gate that
+# UnsetEnvironment=; the journal defaults as in the app. An empty assignment (KEY=) sets
+# the key to empty, as in systemd: an empty SYNC_PAUSE_FILE turns the gate off. It fails
+# closed: an environment file line that names SYNC_PAUSE_FILE or SYNC_PAUSE_JOURNAL but is
+# not a plain KEY=VALUE assignment (which systemd might read differently), an unreadable
+# environment file, an EnvironmentFile= with glob characters (*?[; systemd expands them),
+# or a quoted Environment= entry for them counts as "not our gate". Used by the preflight
+# and right before the new release is started: a release must never start with a gate that
 # is off or watches other paths, since it would take syncs that a rollback then loses.
 # GATE_REASON says why not.
-env_file_gate() { # FILE: "F<SYNC_PAUSE_FILE>" and "J<SYNC_PAUSE_JOURNAL>" lines (parse_kv sets the keys it reads: locals)
-  local SYNC_PAUSE_FILE="" SYNC_PAUSE_JOURNAL=""
+env_file_gate() { # FILE: "F<SYNC_PAUSE_FILE>" / "J<SYNC_PAUSE_JOURNAL>" for each key the file assigns (empty included)
+  # parse_kv sets the keys it reads (locals here). The sentinel, a newline, is no value a
+  # line can give, so a key still holding it was not assigned.
+  local SYNC_PAUSE_FILE=$'\n' SYNC_PAUSE_JOURNAL=$'\n'
   parse_kv "$1" 0 SYNC_PAUSE_FILE SYNC_PAUSE_JOURNAL
-  printf 'F%s\nJ%s\n' "$SYNC_PAUSE_FILE" "$SYNC_PAUSE_JOURNAL"
+  if [[ "$SYNC_PAUSE_FILE" != $'\n' ]]; then printf 'F%s\n' "$SYNC_PAUSE_FILE"; fi
+  if [[ "$SYNC_PAUSE_JOURNAL" != $'\n' ]]; then printf 'J%s\n' "$SYNC_PAUSE_JOURNAL"; fi
 }
 unit_gate_matches() {
   local -a kvs=()
@@ -676,6 +710,10 @@ unit_gate_matches() {
       odd="EnvironmentFile '$f' (not an absolute path)"
       continue
     fi
+    if [[ "$f" == *[*?[]* ]]; then
+      odd="EnvironmentFile '$f' (glob characters: systemd would read every file it matches)"
+      continue
+    fi
     [[ -e "$f" ]] || continue # a missing optional file sets nothing
     if [[ ! -r "$f" ]]; then
       odd="EnvironmentFile $f cannot be read"
@@ -694,8 +732,8 @@ unit_gate_matches() {
     fi
     while IFS= read -r line; do
       case "$line" in
-        F?*) flag="${line#F}" ;;
-        J?*) journal="${line#J}" ;;
+        F*) flag="${line#F}" ;;
+        J*) journal="${line#J}" ;;
       esac
     done < <(env_file_gate "$f")
   done < <(svc show -p EnvironmentFiles --value "$SERVICE" 2>/dev/null)
@@ -739,10 +777,14 @@ version_matches() {
 }
 
 # Restart watch: the unit's MainPID and NRestarts as systemd reports them right after the
-# start (start_app). Restart= brings a crashed release back within RestartSec, possibly
-# between two probes; any change before the release counts as verified means it crashed
-# (or was restarted) and fails the verification.
-START_MAINPID="" START_NRESTARTS=""
+# start (start_app), with the boot id. Restart= brings a crashed release back within
+# RestartSec, possibly between two probes; any change before the release counts as verified
+# means it crashed (or was restarted) and fails the verification. No baseline (systemd did
+# not report both, or no running MainPID right after the start) fails it too. While the
+# journal exists the baseline is also written into it: a resume in the same boot compares
+# the unit against it before it does anything (resume_baseline_ok); after a reboot the
+# resume's own start sets a new one.
+START_MAINPID="" START_NRESTARTS="" RECORD_REASON=""
 unit_pid_restarts() { # prints "MAINPID NRESTARTS"; 1 when systemd does not report both
   local pid nr
   pid="$(svc show -p MainPID --value "$SERVICE" 2>/dev/null)" || return 1
@@ -750,15 +792,22 @@ unit_pid_restarts() { # prints "MAINPID NRESTARTS"; 1 when systemd does not repo
   [[ "$pid" =~ ^[0-9]+$ && "$nr" =~ ^[0-9]+$ ]] || return 1
   echo "$pid $nr"
 }
-restart_watch_record() {
+restart_watch_record() { # 1 (and no baseline) when systemd reports no running MainPID
   local v
   START_MAINPID="" START_NRESTARTS=""
-  v="$(unit_pid_restarts)" || return 0
-  START_MAINPID="${v% *}" START_NRESTARTS="${v#* }"
+  RECORD_REASON="could not read MainPID and NRestarts of $SERVICE from systemd right after the start"
+  v="$(unit_pid_restarts)" || return 1
+  RECORD_REASON="$SERVICE had no running MainPID right after the start (MainPID ${v% *}, NRestarts ${v#* })"
+  [[ "${v% *}" != 0 ]] || return 1
+  START_MAINPID="${v% *}" START_NRESTARTS="${v#* }" RECORD_REASON=""
 }
 restart_watch_ok() { # sets VERIFY_REASON when the app restarted since the start
   local v
-  if [[ -z "$START_MAINPID" ]] || ! v="$(unit_pid_restarts)"; then
+  if [[ -z "$START_MAINPID" ]]; then
+    VERIFY_REASON="no restart watch baseline: ${RECORD_REASON:-the start recorded none} (needed to see a crash restart)"
+    return 1
+  fi
+  if ! v="$(unit_pid_restarts)"; then
     VERIFY_REASON="could not read MainPID and NRestarts of $SERVICE from systemd (needed to see a crash restart)"
     return 1
   fi
@@ -782,7 +831,6 @@ verify_release() {
   if [[ "${2:-}" == gate ]] && ver_ge "$tag" "$FIRST_VERSIONED_TAG"; then gate=1; fi
   deadline=$((SECONDS + VERIFY_TIMEOUT))
   VERIFY_REASON=""
-  [[ -n "$START_MAINPID" ]] || restart_watch_record
   while :; do
     touch_flags
     probe
@@ -928,7 +976,10 @@ journal_note() { # for the alerts: is the journal there (and syncs paused)?
 # blocked while the caller retries or holds (a hold turns it into a hold permit).
 stop_service() {
   permit_remove
-  if svc stop "$SERVICE" && ! svc is-active --quiet "$SERVICE"; then return 0; fi
+  if svc stop "$SERVICE" && ! svc is-active --quiet "$SERVICE"; then
+    J_MAINPID="" J_NRESTARTS="" # no start to watch any more (written with the next phase)
+    return 0
+  fi
   log "WARNING: could not stop $SERVICE (or it is still active)"
   permit_write || true
   return 1
@@ -938,10 +989,24 @@ stop_service() {
 # failed. Health is judged by the verification that follows, which also watches MainPID
 # and NRestarts as recorded here (restart watch).
 start_app() {
-  START_MAINPID="" START_NRESTARTS=""
+  START_MAINPID="" START_NRESTARTS="" RECORD_REASON="systemctl start failed"
   permit_write || log "WARNING: the unit's ExecCondition= may skip this start"
   svc start "$SERVICE" || return 1
-  restart_watch_record
+  restart_watch_record || log "WARNING: $RECORD_REASON; its verification fails"
+  # The baseline goes into the journal (same phase), for a resume in this boot. For the
+  # release an update starts (started, verified) a baseline that is not on disk fails
+  # the verification: a resume could not tell whether it restarted in between.
+  if [[ -e "$JOURNAL" && -n "$J_PHASE" ]]; then
+    J_MAINPID="$START_MAINPID" J_NRESTARTS="$START_NRESTARTS"
+    if [[ "$J_KIND" == update && ("$J_PHASE" == started || "$J_PHASE" == verified) ]] &&
+      { [[ -z "$CUR_BOOT_ID" ]] || ! journal_write "$J_PHASE"; }; then
+      RECORD_REASON="could not write the restart watch baseline (with the boot id) into the switch journal"
+      START_MAINPID="" START_NRESTARTS=""
+    elif [[ "$J_KIND" != update || ("$J_PHASE" != started && "$J_PHASE" != verified) ]]; then
+      journal_write "$J_PHASE" || log "WARNING: could not write the restart watch baseline into the switch journal"
+    fi
+    crash_point baseline
+  fi
   if ! app_running; then
     log "ERROR: $SERVICE is not active after systemctl start (skipped by its ExecCondition=, or it failed at once)"
     return 1
@@ -1159,6 +1224,9 @@ abort_before_switch() {
   else
     send "[${ALERT_NAME}] Update to ${TO} aborted: $1 (${note}). Log: $(log_tail 8)" \
       "Price checker update aborted" "warning" "high"
+    # Resolved: FROM verified healthy and the journal's removal is on disk (rc 1 only
+    # then). Reported above; for --resume not a failed resume.
+    RESOLVED_EXIT=1
   fi
   finish_exit "$rc"
 }
@@ -1440,7 +1508,17 @@ rollback_update() { # roll TO back to FROM; resumable from any rollback phase
   # Recovered. Bookkeeping now, and never fatal.
   failed_tag_add "$TO"
   sync_pause_clear
-  journal_clear || rollback_fail "$JOURNAL_CLEAR_REASON (the rollback itself finished: $FROM runs on the restored database)"
+  if ! journal_clear; then
+    [[ ! -e "$JOURNAL" && ! -L "$JOURNAL" ]] ||
+      rollback_fail "$JOURNAL_CLEAR_REASON (the rollback itself finished: $FROM runs on the restored database)"
+    # The rollback is finished and the journal is gone, only its removal may not be on
+    # disk: nothing for --rollback to resume (it would roll back $FROM itself).
+    log "ERROR: rolled back to $FROM, but: $JOURNAL_CLEAR_REASON"
+    clear_flag
+    send "[${ALERT_NAME}] URGENT: update to ${TO} failed (${J_REASON}) and was rolled back: ${FROM} runs on the restored database, but ${JOURNAL_CLEAR_REASON}. Check the disk. Do NOT run --rollback: the rollback is finished (it would roll back ${FROM} as well). After a power cut the journal may come back; the boot-time resume then finishes the rollback again. Failed database files: ${J_ASIDE}. Log: $(log_tail 10)" \
+      "Price checker rolled back, disk problem" "rotating_light" "urgent"
+    finish_exit 2
+  fi
   clear_flag
   SWITCH_ACTIVE=0
   log "rolled back to $FROM"
@@ -1465,6 +1543,18 @@ manual_rollback_finish() {
   fi
   crash_point stopped
   if ! point_link "$CURRENT_LINK" "$TO"; then
+    if [[ "$(release_of "$CURRENT_LINK")" == "$TO" ]]; then
+      # current moved but the move may not be on disk (a power cut could bring back FROM):
+      # hold. The journal and the permit stay (syncs stay paused; a rerun or the boot-time
+      # resume does the rollback again); the app is started on TO meanwhile.
+      start_app || true
+      log "ERROR: rollback ${FROM} -> ${TO}: $POINT_REASON; the journal $JOURNAL is kept"
+      clear_flag
+      hold_prepare
+      send "[${ALERT_NAME}] URGENT: rollback ${how} ${FROM} → ${TO} is on hold: ${POINT_REASON}. ${HOLD_NOTE}. Syncs stay paused while ${JOURNAL} exists. Fix the cause (disk?), then run: sudo ${OPS_BIN}/auto-update.sh --resume" \
+        "Price checker rollback on hold" "rotating_light" "urgent"
+      finish_exit 2
+    fi
     start_app || true
     sync_pause_clear
     journal_clear || true
@@ -1553,6 +1643,45 @@ resume_committed() {
   commit_update
 }
 
+# TO was started by the interrupted run (phase started or verified): in the same boot, the
+# unit must still run the process that start started (the journal's baseline: MainPID and
+# NRestarts unchanged). A crash restart or a stop in between fails the release, and so does
+# a running app with no baseline to compare with (the run died before it was written) or
+# no way to tell. After a reboot there is nothing to compare: the resume's own start sets a
+# new baseline. BASELINE_REASON says why not.
+resume_baseline_ok() {
+  local v
+  BASELINE_REASON=""
+  if [[ -z "$CUR_BOOT_ID" || -z "$J_BOOT_ID" ]]; then
+    BASELINE_REASON="the boot id of this run or of the interrupted one is unknown, so it is unknown whether $TO restarted since the interrupted run started it"
+    return 1
+  fi
+  if [[ "$J_BOOT_ID" != "$CUR_BOOT_ID" ]]; then
+    log "booted since the interrupted run: $TO is started again and that start is watched"
+    return 0
+  fi
+  if ! v="$(unit_pid_restarts)"; then
+    BASELINE_REASON="could not read MainPID and NRestarts of $SERVICE from systemd to compare with the interrupted run's restart watch baseline"
+    return 1
+  fi
+  if [[ -z "$J_MAINPID" ]]; then
+    # Died before the baseline was on disk: harmless only if nothing runs now (TO's start
+    # never happened, or ended); a running process could be a crash restart.
+    if [[ "${v% *}" == 0 ]]; then
+      log "restart watch: no baseline from the interrupted run and $SERVICE is not running: $TO is started again and that start is watched"
+      return 0
+    fi
+    BASELINE_REASON="$SERVICE runs (MainPID ${v% *}) but the interrupted run left no restart watch baseline for $TO (phase $J_PHASE): it is unknown whether it crashed or restarted since"
+    return 1
+  fi
+  if [[ "$v" != "$J_MAINPID $J_NRESTARTS" ]]; then
+    BASELINE_REASON="$SERVICE stopped or restarted since the interrupted run started $TO (MainPID $J_MAINPID -> ${v% *}, NRestarts $J_NRESTARTS -> ${v#* }): it crashed or was restarted"
+    return 1
+  fi
+  log "restart watch: $SERVICE still runs the process the interrupted run started (MainPID $J_MAINPID, NRestarts $J_NRESTARTS)"
+  return 0
+}
+
 # Resolve an interrupted switch. $1: forward (normal run: verify a started release and
 # commit it, or roll back) or back (--rollback: never commit an unverified release).
 resume_journal() {
@@ -1597,6 +1726,11 @@ resume_journal() {
   fi
   sync_pause_set "resume $FROM -> $TO" || log "WARNING: could not refresh $SYNC_PAUSE_FILE"
   if ((rank >= $(phase_rank rollback))); then
+    rollback_update
+  elif [[ "$direction" == forward ]] && ((rank == $(phase_rank started) || rank == $(phase_rank verified))) &&
+    ! resume_baseline_ok; then
+    J_REASON="$BASELINE_REASON"
+    log "ERROR: $J_REASON"
     rollback_update
   elif ((rank == $(phase_rank verified))); then
     resume_verified "$direction"
@@ -1877,7 +2011,10 @@ if [[ "$AUTO_UPDATE" == "notify" ]]; then
   else
     send "[${ALERT_NAME}] ${TO} available (running ${FROM}). AUTO_UPDATE=notify: install it with: sudo AUTO_UPDATE=on ${OPS_BIN}/auto-update.sh" \
       "Price checker ${TO} available" "package" "default"
-    echo "$TO" >"$NOTIFIED_FILE" 2>/dev/null || log "WARNING: could not write $NOTIFIED_FILE"
+    # Marked only once delivered: otherwise the next run announces it again.
+    if [[ "$SEND_RC" == 0 ]]; then
+      echo "$TO" >"$NOTIFIED_FILE" 2>/dev/null || log "WARNING: could not write $NOTIFIED_FILE"
+    fi
   fi
   exit 0
 fi
@@ -1984,20 +2121,31 @@ if [[ "$resume_state" != enabled || ! -L "$SYSTEMD_DIR/multi-user.target.wants/$
   preflight_fail units "$RESUME_UNIT.service is not enabled for boot (systemctl is-enabled: ${resume_state:-unknown}; $SYSTEMD_DIR/multi-user.target.wants/$RESUME_UNIT.service $([[ -L "$SYSTEMD_DIR/multi-user.target.wants/$RESUME_UNIT.service" ]] && echo exists || echo 'is missing')): sudo systemctl enable $RESUME_UNIT; see deploy/$RESUME_UNIT.service.example"
 fi
 # The app's start gate as systemd runs it (ExecConditionEx shows the flags): one entry that
-# runs as root ("+", flags=privileged) and is this updater's gate: its version mark, the
-# journal, the permit, this updater's path and the hold check.
+# runs /bin/sh as root ("+": flags=privileged, nothing else) with exactly this updater's
+# gate script: START_GATE_TEMPLATE with our state, journal, permit and updater paths,
+# compared whole (a run of blanks counts as one: systemd joins continuation lines with
+# blanks), so a gate that watches a lookalike path (switch-in-progress.bak) or was edited
+# is refused.
+gate_norm() { printf '%s' "$1" | tr -s ' \t' '  ' | sed 's/^ //; s/ $//'; }
 start_gate_ok() {
-  local entry flags
+  local entry flags argv want="$START_GATE_TEMPLATE" head="{ path=/bin/sh ; argv[]="
+  want="${want//@STATE@/"$SHARED_STATE"}"
+  want="${want//@JOURNAL@/"$JOURNAL"}"
+  want="${want//@PERMIT@/"$START_FLAG"}"
+  want="${want//@UPDATER@/"$OPS_BIN/auto-update.sh"}"
+  want="$(gate_norm "/bin/sh -c $want")"
   while IFS= read -r entry; do
-    [[ "$entry" == *"$START_GATE_MARK"* && "$entry" == *"$JOURNAL"* && "$entry" == *"$START_FLAG"* &&
-      "$entry" == *"$OPS_BIN/auto-update.sh"* && "$entry" == *HELD_JOURNAL_SHA256* ]] || continue
-    flags="$(printf '%s\n' "$entry" | sed -n 's/.* ; flags=\([^ ;]*\) ; .*/\1/p')"
-    [[ "|$flags|" == *"|privileged|"* ]] && return 0
+    [[ "$entry" == "$head"* ]] || continue
+    argv="${entry#"$head"}"
+    argv="${argv% ; flags=*}"
+    flags="${entry##* ; flags=}"
+    flags="${flags%% ;*}"
+    [[ "$flags" == privileged && "$(gate_norm "$argv")" == "$want" ]] && return 0
   done < <(svc show -p ExecConditionEx --value "$SERVICE" 2>/dev/null | sed 's/{ path=/\n{ path=/g')
   return 1
 }
 start_gate_ok ||
-  preflight_fail units "the app unit $SERVICE has no current start gate: an ExecCondition= run as root (\"+\") with ${START_GATE_MARK%;} that checks $JOURNAL, $START_FLAG and $OPS_BIN/auto-update.sh (see deploy/price-checker.service.example; an older gate must be replaced, then systemctl daemon-reload)"
+  preflight_fail units "the app unit $SERVICE has no current start gate: an ExecCondition= run as root (\"+\") that is exactly the gate of deploy/price-checker.service.example (${START_GATE_MARK%;}) with the paths $SHARED_STATE, $JOURNAL, $START_FLAG and $OPS_BIN/auto-update.sh (an older or edited gate must be replaced, then systemctl daemon-reload)"
 if [[ "$DRY_RUN" == 0 ]]; then
   # Leftovers of an interrupted build, and a stale copy of the target (neither current nor
   # previous): removed before the disk check, which would count them.
