@@ -2149,8 +2149,11 @@ fi
 #    files say;
 #  - the unit files: FragmentPath, then each of DropInPaths, read directly in systemd's
 #    order, as systemd parses them (gate_unit_lines);
-#  - what systemd has loaded (ExecConditionEx): one entry, /bin/sh as root ("+":
-#    flags=privileged, nothing else) with exactly that argv.
+#  - what systemd has loaded, read over D-Bus as structured data (loaded_gate_ok): one
+#    ExecConditionEx entry, /bin/sh as root ("+": flags exactly privileged) with argv
+#    exactly /bin/sh, -c, <script>. This one is authoritative: NeedDaemonReload compares
+#    mtimes (a drop-in restored with cp -a keeps its old one) and systemctl show joins argv
+#    with blanks, so neither sees a stale gate whose script is split into arguments.
 # GATE_UNIT_REASON says why not.
 # gate_unit_lines: the ExecCondition= lines in effect, per file as systemd parses it: a
 # UTF-8 BOM at the start of a file dropped; a comment line (# or ;) skipped, also inside a
@@ -2215,7 +2218,7 @@ gate_unit_lines() {
   done
 }
 start_gate_ok() {
-  local entry flags argv reload n=0 want="$START_GATE_TEMPLATE" head="{ path=/bin/sh ; argv[]="
+  local reload want="$START_GATE_TEMPLATE"
   want="${want//@STATE@/"$SHARED_STATE"}"
   want="${want//@JOURNAL@/"$JOURNAL"}"
   want="${want//@PERMIT@/"$START_FLAG"}"
@@ -2238,19 +2241,80 @@ start_gate_ok() {
     GATE_UNIT_REASON="its ExecCondition= line is not exactly the gate line"
     return 1
   fi
-  GATE_UNIT_REASON="systemd has not loaded exactly that gate"
-  while IFS= read -r entry; do
-    [[ "$entry" == "{ path="* ]] || continue
-    n=$((n + 1))
-    [[ "$entry" == "$head"* ]] || return 1
-    argv="${entry#"$head"}"
-    argv="${argv% ; flags=*}"
-    flags="${entry##* ; flags=}"
-    flags="${flags%% ;*}"
-    [[ "$flags" == privileged && "$argv" == "/bin/sh -c $want" ]] || return 1
-  done < <(svc show -p ExecConditionEx --value "$SERVICE" 2>/dev/null | sed 's/{ path=/\n{ path=/g')
-  ((n == 1)) || return 1
+  loaded_gate_ok "$want" || return 1
   GATE_UNIT_REASON=""
+}
+# What systemd has loaded, read as structured data over D-Bus (busctl get-property
+# ExecConditionEx on the unit's object path from GetUnit). systemctl show joins argv with
+# blanks, so a script split into several arguments looks like the gate there, and
+# NeedDaemonReload compares mtimes, so a drop-in restored with its old mtime (cp -a) leaves
+# such a gate loaded with NeedDaemonReload=no. Required: exactly one entry, path /bin/sh,
+# argv exactly 3 elements (/bin/sh, -c, the gate script byte for byte), flags exactly
+# privileged ("+"). With jq: the JSON output (busctl --json=short). Without: busctl's plain
+# output must be exactly the one line it prints for that entry (strings in double quotes,
+# '"' escaped as \"), then the 7 numbers. Any read or parse failure: refused.
+bus() { busctl --system "$@" 9>&-; }
+loaded_gate_ok() { # WANT; 1 and GATE_UNIT_REASON when not
+  local want="$1" unit="$SERVICE" out path verdict esc pre rest num=' -?[0-9]+' jq=0
+  local m=org.freedesktop.systemd1 ok_path='^/org/freedesktop/systemd1/unit/[A-Za-z0-9_]+$'
+  [[ "$unit" == *.service ]] || unit="$unit.service"
+  GATE_UNIT_REASON="systemd has not loaded exactly that gate (D-Bus ExecConditionEx of $unit"
+  if [[ "$want" == *[\'\\]* || -n "$(printf '%s' "$want" | LC_ALL=C tr -d ' -~')" ]]; then
+    GATE_UNIT_REASON+=": the expected gate has a byte other than printable ASCII, a quote or a backslash, cannot compare it)"
+    return 1
+  fi
+  if ! command -v busctl >/dev/null 2>&1; then
+    GATE_UNIT_REASON+=": busctl not found)"
+    return 1
+  fi
+  command -v jq >/dev/null 2>&1 && jq=1
+  if ((jq)); then
+    out="$(bus --json=short call "$m" /org/freedesktop/systemd1 "$m.Manager" GetUnit s "$unit" 2>/dev/null)" &&
+      path="$(printf '%s' "$out" | jq -r 'if type == "object" and .type == "o" and (.data | type) == "array" and (.data | length) == 1 and (.data[0] | type) == "string" then .data[0] else error("not one object path") end' 2>/dev/null)" ||
+      path=""
+  else
+    out="$(bus call "$m" /org/freedesktop/systemd1 "$m.Manager" GetUnit s "$unit" 2>/dev/null)" || out=""
+    path=""
+    [[ "$out" =~ ^o\ \"([^\"]*)\"$ ]] && path="${BASH_REMATCH[1]}"
+  fi
+  if [[ ! "$path" =~ $ok_path ]]; then
+    GATE_UNIT_REASON+=": could not read its object path with busctl call GetUnit)"
+    return 1
+  fi
+  if ((jq)); then
+    if ! out="$(bus --json=short get-property "$m" "$path" "$m.Service" ExecConditionEx 2>/dev/null)"; then
+      GATE_UNIT_REASON+=": busctl get-property failed)"
+      return 1
+    fi
+    # shellcheck disable=SC2016 # jq program, $want is a jq variable
+    verdict="$(printf '%s' "$out" | jq -r --arg want "$want" '
+      if type != "object" or .type != "a(sasasttttuii)" or (.data | type) != "array" then "not a list of entries"
+      elif (.data | length) != 1 then "\(.data | length) entries, not exactly one"
+      else .data[0] |
+        if type != "array" or length != 10 or (.[1] | type) != "array" or (.[2] | type) != "array" then "a malformed entry"
+        elif .[0] != "/bin/sh" then "path is not /bin/sh"
+        elif (.[1] | length) != 3 then "\(.[1] | length) arguments, not exactly 3 (/bin/sh, -c, the gate script)"
+        elif .[1][0] != "/bin/sh" or .[1][1] != "-c" then "the arguments do not start /bin/sh -c"
+        elif .[1][2] != $want then "its script is not the gate script byte for byte"
+        elif .[2] != ["privileged"] then "flags \(.[2] | join(",")), not exactly privileged (+)"
+        else "ok" end
+      end' 2>/dev/null)" || verdict=""
+  else
+    if ! out="$(bus get-property "$m" "$path" "$m.Service" ExecConditionEx 2>/dev/null)"; then
+      GATE_UNIT_REASON+=": busctl get-property failed)"
+      return 1
+    fi
+    esc="${want//\"/\\\"}"
+    pre="a(sasasttttuii) 1 \"/bin/sh\" 3 \"/bin/sh\" \"-c\" \"$esc\" 1 \"privileged\""
+    rest="${out#"$pre"}"
+    if [[ "$out" == "$pre"* && "$rest" =~ ^($num){7}$ ]]; then verdict=ok
+    elif [[ "$out" =~ ^a\(sasasttttuii\)\ ([0-9]+)( |$) && "${BASH_REMATCH[1]}" != 1 ]]; then verdict="${BASH_REMATCH[1]} entries, not exactly one"
+    else verdict="not exactly /bin/sh -c <the gate script> with flags privileged (+), byte for byte"; fi
+  fi
+  if [[ "$verdict" != ok ]]; then
+    GATE_UNIT_REASON+=": ${verdict:-unreadable})"
+    return 1
+  fi
 }
 start_gate_ok ||
   preflight_fail units "the app unit $SERVICE has no current start gate ($GATE_UNIT_REASON): it needs exactly one ExecCondition= in effect, run as root (\"+\"), that is the one-line gate of deploy/price-checker.service.example (${START_GATE_MARK%;}) byte for byte, with the paths $SHARED_STATE, $JOURNAL, $START_FLAG and $OPS_BIN/auto-update.sh (an older, edited or extra gate must be replaced or removed, then systemctl daemon-reload)"
