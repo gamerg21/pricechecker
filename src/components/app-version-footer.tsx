@@ -2,10 +2,15 @@
 
 import { usePathname } from "next/navigation";
 
+/**
+ * Minimal floating version label for the customer- and staff-facing scan pages
+ * (e.g. /lookup). Hidden on the kiosk (/) and on /admin, whose layout renders
+ * its own page footer with project links.
+ */
 export function AppVersionFooter({ version }: { version: string }) {
-  const pathname = usePathname();
+  const pathname = usePathname() ?? "";
 
-  if (pathname === "/") {
+  if (pathname === "/" || pathname === "/admin" || pathname.startsWith("/admin/")) {
     return null;
   }
 
