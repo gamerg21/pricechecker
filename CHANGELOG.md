@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.1 - 2026-12-06
 
 ### Changed
 - **Admin page footer.** The admin pages (sign-in included) now end with a proper footer in the page flow, styled like the admin header, instead of the version label floating over the content. It shows the app name, the running version (linking to its GitHub release), and links to the source code, changelog, issue tracker and MIT license, each opening in a new tab. It stacks at phone width. The project links are defined once in `src/lib/project-links.ts`.
