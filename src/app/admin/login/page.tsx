@@ -7,7 +7,7 @@ export default function AdminLoginPage() {
   const [state, formAction, pending] = useActionState(loginAction, null);
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-slate-100 p-4">
+    <main className="flex flex-1 items-center justify-center bg-slate-100 p-4">
       <div className="w-full max-w-sm rounded-xl bg-white p-8 shadow">
         <h1 className="mb-1 text-2xl font-bold text-slate-900">Admin login</h1>
         <p className="mb-6 text-sm text-slate-500">Price checker administration</p>
